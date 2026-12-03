@@ -214,18 +214,48 @@ function columnIndex(letters: string): number {
   return index - 1;
 }
 
-function toNumber(value: unknown): number {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
-  if (typeof value === 'boolean') return value ? 1 : 0;
-  const text = String(value ?? '').trim().replace(/\s/g, '').replace(',', '.');
-  const parsed = Number(text);
-  return Number.isFinite(parsed) ? parsed : 0;
+function isNull(value: unknown): boolean {
+  return value === null || value === undefined;
 }
 
-function toText(value: unknown): string {
-  if (value === null || value === undefined) return '';
+/** Numbers follow PostgreSQL: NULL stays NULL, empty text is NULL, bad text is NULL. */
+function toNumber(value: unknown): number | null {
+  if (isNull(value)) return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  const text = String(value).trim().replace(/\s/g, '').replace(',', '.');
+  if (text === '') return null;
+  const parsed = Number(text);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function toText(value: unknown): string | null {
+  if (isNull(value)) return null;
   if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
   return String(value);
+}
+
+/** SQL three-valued truthiness: NULL and empty are unknown. */
+function sqlBool(value: unknown): boolean | null {
+  if (isNull(value) || value === '') return null;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  const text = String(value).trim().toLowerCase();
+  if (text === 'false' || text === 'f' || text === '0') return false;
+  return true;
+}
+
+/**
+ * ROUND with PostgreSQL/Excel semantics: halves go away from zero, so ROUND(-1.5) is -2.
+ * The epsilon compensates for binary representations of decimal halves such as 1.005.
+ */
+function roundHalfAway(value: number, digits: number): number {
+  const clamped = Math.max(-15, Math.min(15, Math.trunc(digits)));
+  const factor = 10 ** clamped;
+  const scaled = value * factor;
+  const magnitude = Math.abs(scaled);
+  const rounded = Math.round(magnitude + magnitude * 1e-15);
+  return (scaled < 0 ? -rounded : rounded) / factor;
 }
 
 function evaluateNode(node: Node, ctx: EvalContext): unknown {
@@ -248,42 +278,48 @@ function evaluateNode(node: Node, ctx: EvalContext): unknown {
       if (index >= 0) return ctx.values[index];
       throw new FormulaError(`Неизвестный столбец ${node.ref}`);
     }
-    case 'neg':
-      return -toNumber(evaluateNode(node.node, ctx));
+    case 'neg': {
+      const value = toNumber(evaluateNode(node.node, ctx));
+      return value === null ? null : -value;
+    }
     case 'binary': {
       const left = evaluateNode(node.left, ctx);
       const right = evaluateNode(node.right, ctx);
+      if (node.op === '&') {
+        const a = toText(left);
+        const b = toText(right);
+        return a === null || b === null ? null : a + b;
+      }
+      if (node.op === '=' || node.op === '<>') {
+        const a = toText(left);
+        const b = toText(right);
+        if (a === null || b === null) return null;
+        return node.op === '=' ? a === b : a !== b;
+      }
+      const a = toNumber(left);
+      const b = toNumber(right);
+      if (a === null || b === null) return null;
       switch (node.op) {
-        case '&':
-          return toText(left) + toText(right);
         case '+':
-          return toNumber(left) + toNumber(right);
+          return a + b;
         case '-':
-          return toNumber(left) - toNumber(right);
+          return a - b;
         case '*':
-          return toNumber(left) * toNumber(right);
-        case '/': {
-          const divisor = toNumber(right);
-          return divisor === 0 ? null : toNumber(left) / divisor;
-        }
-        case '%': {
-          const divisor = toNumber(right);
-          return divisor === 0 ? null : toNumber(left) % divisor;
-        }
+          return a * b;
+        case '/':
+          return b === 0 ? null : a / b;
+        case '%':
+          return b === 0 ? null : a % b;
         case '^':
-          return toNumber(left) ** toNumber(right);
-        case '=':
-          return toText(left) === toText(right);
-        case '<>':
-          return toText(left) !== toText(right);
+          return a ** b;
         case '<':
-          return toNumber(left) < toNumber(right);
+          return a < b;
         case '<=':
-          return toNumber(left) <= toNumber(right);
+          return a <= b;
         case '>':
-          return toNumber(left) > toNumber(right);
+          return a > b;
         case '>=':
-          return toNumber(left) >= toNumber(right);
+          return a >= b;
         default:
           throw new FormulaError('Неизвестный оператор');
       }
@@ -301,59 +337,79 @@ function evaluateCall(node: Node & { kind: 'call' }, ctx: EvalContext): unknown 
   const values = args(node, ctx);
   const num = values.map(toNumber);
   const text = values.map(toText);
+  const nullArg = (index: number) => num[index] === null;
   switch (node.name) {
-    case 'IF':
-      return values.length >= 2
-        ? values[0] ? values[1] : values.length > 2 ? values[2] : null
-        : null;
-    case 'AND':
-      return values.every(Boolean);
-    case 'OR':
-      return values.some(Boolean);
-    case 'NOT':
-      return !values[0];
-    case 'ROUND': {
-      const digits = values.length > 1 ? Math.trunc(num[1]) : 0;
-      const factor = 10 ** digits;
-      return Math.round(num[0] * factor) / factor;
+    case 'IF': {
+      const condition = sqlBool(values[0]);
+      return condition === true ? values[1] : values.length > 2 ? values[2] : null;
     }
+    case 'AND': {
+      const states = values.map(sqlBool);
+      if (states.includes(false)) return false;
+      return states.includes(null) ? null : true;
+    }
+    case 'OR': {
+      const states = values.map(sqlBool);
+      if (states.includes(true)) return true;
+      return states.includes(null) ? null : false;
+    }
+    case 'NOT': {
+      const state = sqlBool(values[0]);
+      return state === null ? null : !state;
+    }
+    case 'ROUND':
+      if (nullArg(0) || (values.length > 1 && nullArg(1))) return null;
+      return roundHalfAway(
+        num[0] as number,
+        values.length > 1 ? (num[1] as number) : 0,
+      );
     case 'ABS':
-      return Math.abs(num[0]);
+      return nullArg(0) ? null : Math.abs(num[0] as number);
     case 'CEIL':
     case 'CEILING':
-      return Math.ceil(num[0]);
+      return nullArg(0) ? null : Math.ceil(num[0] as number);
     case 'FLOOR':
-      return Math.floor(num[0]);
+      return nullArg(0) ? null : Math.floor(num[0] as number);
     case 'SQRT':
-      return num[0] < 0 ? null : Math.sqrt(num[0]);
+      if (nullArg(0)) return null;
+      return (num[0] as number) < 0 ? null : Math.sqrt(num[0] as number);
     case 'POWER':
-      return num[0] ** num[1];
+      return nullArg(0) || nullArg(1) ? null : (num[0] as number) ** (num[1] as number);
     case 'MOD':
-      return num[1] === 0 ? null : num[0] % num[1];
+      return nullArg(0) || nullArg(1) || num[1] === 0
+        ? null
+        : (num[0] as number) % (num[1] as number);
     case 'LOWER':
-      return text[0].toLowerCase();
+      return text[0] === null ? null : text[0].toLowerCase();
     case 'UPPER':
-      return text[0].toUpperCase();
+      return text[0] === null ? null : text[0].toUpperCase();
     case 'TRIM':
-      return text[0].trim();
+      return text[0] === null ? null : text[0].trim();
     case 'LEN':
     case 'LENGTH':
-      return text[0].length;
+      return text[0] === null ? null : text[0].length;
     case 'CONCAT':
     case 'CONCATENATE':
-      return text.join('');
+      // The view renders CONCAT as SQL ||, which is NULL when any argument is NULL.
+      return text.some((part) => part === null) ? null : text.join('');
     case 'LEFT':
-      return text[0].slice(0, Math.max(0, Math.trunc(num[1])));
     case 'RIGHT':
-      return text[0].slice(-Math.max(0, Math.trunc(num[1])));
     case 'MID':
     case 'SUBSTRING': {
-      const start = Math.max(0, Math.trunc(num[1]) - 1);
-      return values.length > 2 ? text[0].slice(start, start + Math.trunc(num[2])) : text[0].slice(start);
+      if (text[0] === null || nullArg(1)) return null;
+      const count = Math.max(0, Math.trunc(num[1] as number));
+      if (node.name === 'LEFT') return text[0].slice(0, count);
+      if (node.name === 'RIGHT') return text[0].slice(-count);
+      if (values.length > 2 && nullArg(2)) return null;
+      const start = Math.max(0, count - 1);
+      const length = values.length > 2 ? Math.max(0, Math.trunc(num[2] as number)) : undefined;
+      return length === undefined ? text[0].slice(start) : text[0].slice(start, start + length);
     }
     case 'COALESCE':
-    case 'IFNULL':
-      return values.find((value) => value !== null && value !== undefined && value !== '') ?? null;
+    case 'IFNULL': {
+      const found = values.find((value) => !isNull(value));
+      return found === undefined ? null : found;
+    }
     case 'TEXT':
       return text[0];
     default:

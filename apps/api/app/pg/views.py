@@ -366,8 +366,34 @@ def translate(formula: str, columns: list[Column], first_row: int = 1) -> str:
     return _sql(_resolve(tree, columns, first_row))
 
 
+SECURITY_INVOKER_MIN_VERSION = 150_000
+
+
+def view_security(server_version: int, row_level_security: bool) -> bool:
+    """Whether the view must run with the caller's rights.
+
+    Before PostgreSQL 15 a view reads its base tables with the owner's rights, so a view
+    on a table with row-level security can expose rows the caller's policy hides. From 15
+    on security_invoker makes the view respect the caller's policies; on older servers
+    such a view is refused instead of silently widening access.
+    """
+    if server_version >= SECURITY_INVOKER_MIN_VERSION:
+        return True
+    if row_level_security:
+        raise FormulaError(
+            "Для представления на таблице с row-level security нужен PostgreSQL 15 "
+            "или новее: в более старых версиях представление читает данные с правами "
+            "владельца и может показать строки, скрытые политикой."
+        )
+    return False
+
+
 def create_view_sql(
-    info: TableInfo, name: str, expressions: list[tuple[str, str]], replace: bool = False
+    info: TableInfo,
+    name: str,
+    expressions: list[tuple[str, str]],
+    replace: bool = False,
+    security_invoker: bool = False,
 ) -> str:
     """Build CREATE [OR REPLACE] VIEW for a table plus already translated expressions."""
     if not IDENT_RE.match(name):
@@ -385,7 +411,8 @@ def create_view_sql(
     selected = [f"t.{quote_ident(c.name)}" for c in info.columns]
     selected += [f"({expression}) AS {quote_ident(column)}" for column, expression in expressions]
     verb = "CREATE OR REPLACE VIEW" if replace else "CREATE VIEW"
+    options = " WITH (security_invoker = true)" if security_invoker else ""
     return (
-        f"{verb} {quote_ident(info.schema)}.{quote_ident(name)} AS "
+        f"{verb} {quote_ident(info.schema)}.{quote_ident(name)}{options} AS "
         f"SELECT {', '.join(selected)} FROM {info.qualified} AS t"
     )

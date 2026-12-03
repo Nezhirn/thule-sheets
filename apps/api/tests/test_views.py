@@ -3,12 +3,23 @@ import httpx
 import pytest
 
 from app.pg.catalog import Column
-from app.pg.views import FormulaError, create_view_sql, translate
+from app.pg.views import (
+    FormulaError,
+    create_view_sql,
+    translate,
+    view_security,
+)
 from tests.conftest import RAW_DSN, db_connection
 
 SCHEMA_SQL = """
 DROP SCHEMA IF EXISTS computed CASCADE;
 CREATE SCHEMA computed;
+CREATE TABLE computed.secret (
+    id serial PRIMARY KEY,
+    amount numeric(10, 2) NOT NULL
+);
+ALTER TABLE computed.secret ENABLE ROW LEVEL SECURITY;
+INSERT INTO computed.secret (amount) VALUES (42.00);
 CREATE TABLE computed.items (
     id serial PRIMARY KEY,
     title text NOT NULL,
@@ -168,3 +179,56 @@ def test_create_view_sql_quotes_identifiers() -> None:
     sql = create_view_sql(Info(), "v1", [("total", "1 + 1")])  # type: ignore[arg-type]
     assert sql.startswith('CREATE VIEW "public"."v1" AS SELECT t."id"')
     assert "DROP" not in sql
+
+@pytest.mark.parametrize(
+    ("version", "rls", "expected"),
+    [
+        (170_000, True, True),
+        (170_000, False, True),
+        (150_000, True, True),
+        (140_000, False, False),
+    ],
+)
+def test_view_security(version: int, rls: bool, expected: bool) -> None:
+    assert view_security(version, rls) is expected
+
+
+def test_view_security_refuses_rls_on_older_servers() -> None:
+    with pytest.raises(FormulaError, match="row-level security"):
+        view_security(140_000, True)
+
+
+def test_create_view_sql_adds_security_invoker() -> None:
+    class Info:
+        schema = "public"
+        name = "items"
+        qualified = '"public"."items"'
+        columns_by_name = {"id": object()}
+        columns = [type("C", (), {"name": "id"})()]
+
+    sql = create_view_sql(
+        Info(), "v1", [("total", "1 + 1")], security_invoker=True  # type: ignore[arg-type]
+    )
+    assert sql.startswith(
+        'CREATE VIEW "public"."v1" WITH (security_invoker = true) AS SELECT'
+    )
+
+
+async def test_views_respect_the_caller(
+    client: httpx.AsyncClient, computed_db: None
+) -> None:
+    connection_id = await db_connection(client)
+    response = await client.post(
+        f"/api/connections/{connection_id}/schemas/computed/tables/secret/views",
+        json={"name": "secret_view", "columns": [{"name": "doubled", "formula": "=B1*2"}]},
+    )
+    assert response.status_code == 201, response.text
+
+    conn = await asyncpg.connect(RAW_DSN)
+    options = await conn.fetchval(
+        "SELECT reloptions FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'computed' AND c.relname = 'secret_view'"
+    )
+    await conn.execute("DROP VIEW computed.secret_view")
+    await conn.close()
+    assert options is not None and "security_invoker=true" in options

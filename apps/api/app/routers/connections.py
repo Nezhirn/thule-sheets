@@ -633,7 +633,21 @@ async def create_computed_view(
                 (column.name, view_sql.translate(column.formula, info.columns))
                 for column in data.columns
             ]
-            sql = view_sql.create_view_sql(info, data.name, expressions, data.replace)
+            version = int(await db.fetchval("SHOW server_version_num"))
+            row_level_security = bool(
+                await db.fetchval(
+                    "SELECT relrowsecurity OR relforcerowsecurity "
+                    "FROM pg_class WHERE oid = $1",
+                    info.oid,
+                )
+            )
+            sql = view_sql.create_view_sql(
+                info,
+                data.name,
+                expressions,
+                data.replace,
+                security_invoker=view_sql.view_security(version, row_level_security),
+            )
             await db.execute(sql)
         except view_sql.FormulaError as exc:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
