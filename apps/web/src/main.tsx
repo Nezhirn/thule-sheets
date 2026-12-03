@@ -8,6 +8,7 @@ import { Sidebar } from './components/Sidebar';
 import { Spinner, ToastProvider } from './components/ui';
 import { AuthProvider, useAuth } from './lib/auth';
 import { HomePage } from './pages/HomePage';
+import { InstallPage } from './pages/InstallPage';
 import { LoginPage } from './pages/LoginPage';
 import './styles.css';
 
@@ -55,6 +56,7 @@ const router = createBrowserRouter(
   createRoutesFromElements(
     <>
       <Route path="/login" element={<LoginPage />} />
+      <Route path="/install" element={<InstallPage />} />
       <Route element={<Shell />}>
         <Route index element={<HomePage view="all" />} />
         <Route path="recent" element={<HomePage key="recent" view="recent" />} />

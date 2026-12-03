@@ -166,6 +166,16 @@ export interface RowsPage {
 
 export type RowKey = Record<string, string | null>;
 
+export interface InstallStatus {
+  installed: boolean;
+  users: number;
+  can_configure: boolean;
+  live_backend: string;
+  effective_backend: string | null;
+  live_available: boolean;
+  redis_configured: boolean;
+}
+
 export interface DbComputedColumn {
   name: string;
   formula: string;
@@ -233,8 +243,13 @@ function errorMessage(status: number, detail: unknown): string {
   return `Ошибка ${status}`;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const init: RequestInit = { method, credentials: 'same-origin', headers: {} };
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  headers?: Record<string, string>,
+): Promise<T> {
+  const init: RequestInit = { method, credentials: 'same-origin', headers: { ...headers } };
   if (body instanceof FormData) {
     init.body = body;
   } else if (body !== undefined) {
@@ -384,6 +399,21 @@ export const api = {
       'GET',
       `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/computed-columns`,
     ),
+  installStatus: (token?: string) =>
+    request<InstallStatus>(
+      'GET',
+      '/install/status',
+      undefined,
+      token ? { 'X-Install-Token': token } : undefined,
+    ),
+  testInstallRedis: (redisUrl: string, token?: string) =>
+    request<{ ok: boolean }>('POST', '/install/test', { redis_url: redisUrl, token }),
+  configureInstall: (liveBackend: 'memory' | 'redis', redisUrl: string | undefined, token?: string) =>
+    request<InstallStatus>('POST', '/install/configure', {
+      live_backend: liveBackend,
+      redis_url: redisUrl,
+      token,
+    }),
   /** Replace the computed columns remembered for this table sheet. */
   saveComputedColumns: (id: string, schema: string, table: string, columns: DbComputedColumn[]) =>
     request<DbComputedColumn[]>(
