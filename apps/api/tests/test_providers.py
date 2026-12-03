@@ -5,17 +5,17 @@ import httpx
 import pytest
 
 from app.providers import available, provider_class
-from app.providers.base import ConnectionConfig, FilterIn, RowChange
+from app.providers.base import ConnectionConfig, FilterIn, ProviderError, RowChange
 from app.providers.mysql import MySQLProvider
 from app.providers.postgres import PostgresProvider
-from app.providers.registry import register, _PROVIDERS
+from app.providers.registry import _PROVIDERS, register
 
 
 def test_builtin_providers_are_registered() -> None:
     kinds = {item["kind"] for item in available()}
     assert {"postgres", "mysql", "mssql"} <= kinds
     assert provider_class("mysql") is MySQLProvider
-    with pytest.raises(Exception):
+    with pytest.raises(ProviderError):
         provider_class("nope")
 
 
