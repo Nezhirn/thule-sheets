@@ -8,7 +8,7 @@
  */
 import { CommandType } from '@univerjs/core';
 
-import { contiguousLastRev, isOwnOperation } from './liveRevision';
+import { contiguousLastRev, shouldApplyServerOperation } from './liveRevision';
 import type { FUniver } from './univer';
 
 export type LiveState = 'connecting' | 'on' | 'reconnecting' | 'off' | 'error';
@@ -262,8 +262,14 @@ export class LiveSession {
     let applied = false;
     for (const item of items.sort((a, b) => a.rev - b.rev)) {
       if (item.rev <= this.lastRev) continue;
-      const own = isOwnOperation(item.op.client_id, fallbackClientId, this.clientId);
-      if (!own) {
+      if (
+        shouldApplyServerOperation(
+          item.op.id,
+          item.op.client_id,
+          fallbackClientId,
+          this.clientId,
+        )
+      ) {
         try {
           const ok = api.syncExecuteCommand(item.op.id, item.op.params, { fromCollab: true });
           if (ok === false) throw new Error('операция не применена');
