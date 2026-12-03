@@ -387,7 +387,8 @@ function evaluateCall(node: Node & { kind: 'call' }, ctx: EvalContext): unknown 
       return text[0] === null ? null : text[0].trim();
     case 'LEN':
     case 'LENGTH':
-      return text[0] === null ? null : text[0].length;
+      // PostgreSQL counts characters, JavaScript length counts UTF-16 units.
+      return text[0] === null ? null : Array.from(text[0]).length;
     case 'CONCAT':
     case 'CONCATENATE':
       // The view renders CONCAT as SQL ||, which is NULL when any argument is NULL.
@@ -397,13 +398,24 @@ function evaluateCall(node: Node & { kind: 'call' }, ctx: EvalContext): unknown 
     case 'MID':
     case 'SUBSTRING': {
       if (text[0] === null || nullArg(1)) return null;
-      const count = Math.max(0, Math.trunc(num[1] as number));
-      if (node.name === 'LEFT') return text[0].slice(0, count);
-      if (node.name === 'RIGHT') return text[0].slice(-count);
+      const chars = Array.from(text[0]);
+      const count = Math.trunc(num[1] as number);
+      if (node.name === 'LEFT') {
+        // PostgreSQL: a negative count drops that many characters from the right.
+        const take = count >= 0 ? count : Math.max(0, chars.length + count);
+        return chars.slice(0, take).join('');
+      }
+      if (node.name === 'RIGHT') {
+        // Zero is empty; a negative count drops characters from the left.
+        if (count === 0) return '';
+        return chars.slice(-count).join('');
+      }
       if (values.length > 2 && nullArg(2)) return null;
       const start = Math.max(0, count - 1);
       const length = values.length > 2 ? Math.max(0, Math.trunc(num[2] as number)) : undefined;
-      return length === undefined ? text[0].slice(start) : text[0].slice(start, start + length);
+      return length === undefined
+        ? chars.slice(start).join('')
+        : chars.slice(start, start + length).join('');
     }
     case 'COALESCE':
     case 'IFNULL': {

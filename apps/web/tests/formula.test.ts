@@ -30,6 +30,16 @@ test('NULL propagates like SQL instead of becoming zero or an empty string', () 
   assert.equal(evaluateFormula('=COALESCE(C1, 0)', row([null, null, null])), 0);
 });
 
+test('string functions match PostgreSQL edge cases', () => {
+  assert.equal(evaluateFormula('=RIGHT("abcde", 0)', row([])), '');
+  assert.equal(evaluateFormula('=RIGHT("abcde", -2)', row([])), 'cde');
+  assert.equal(evaluateFormula('=RIGHT("abcde", 2)', row([])), 'de');
+  assert.equal(evaluateFormula('=LEFT("abcde", 0)', row([])), '');
+  assert.equal(evaluateFormula('=LEFT("abcde", -2)', row([])), 'abc');
+  assert.equal(evaluateFormula('=MID("abcde", 2, 0)', row([])), '');
+  assert.equal(evaluateFormula('=LEN("😀")', row([])), 1);
+});
+
 test('division and modulo by zero yield NULL', () => {
   assert.equal(evaluateFormula('=C1/D1', row([null, null, '1', '0'])), null);
   assert.equal(evaluateFormula('=MOD(C1, D1)', row([null, null, '1', '0'])), null);
