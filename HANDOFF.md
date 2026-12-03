@@ -102,6 +102,8 @@ cd apps/api && .venv/bin/pytest -q && .venv/bin/ruff check app tests && .venv/bi
 cd apps/web && npx tsc --noEmit && npx vite build
 ```
 
+Метаданные подключаются через `THULE_DB_HOST`, `THULE_DB_PORT`, `THULE_DB_NAME`, `THULE_DB_USER`, `THULE_DB_PASSWORD`: DSN собирается в контейнере, `THULE_DATABASE_URL` больше нет. Порт приложения задаётся только в `docker-compose.yml` (`127.0.0.1:8010:8000`), без `APP_BIND`/`APP_PORT`.
+
 Тесты используют отдельную базу `thule_sheets_test` в том же контейнере (создана). Для ручной проверки PostgreSQL-интеграции есть демо-база `demo_shop` (customers, products, orders с enum, view sales_by_product): host 127.0.0.1, port 55432, user/password `thule`/`thule`.
 
 На момент передачи могут быть запущены фоновые процессы uvicorn (8010) и vite (5180).

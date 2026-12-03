@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
@@ -11,7 +12,13 @@ class Settings(BaseSettings):
 
     environment: Literal["dev", "prod"] = "dev"
 
-    database_url: str = "postgresql+asyncpg://thule:thule@127.0.0.1:55432/thule_sheets"
+    # Control-plane PostgreSQL. The URL is assembled in the container from these
+    # values instead of storing a DSN in the environment.
+    db_host: str = "127.0.0.1"
+    db_port: int = 55432
+    db_name: str = "thule_sheets"
+    db_user: str = "thule"
+    db_password: str = "thule"
     # Disable pooling when the event loop changes between uses (tests).
     db_pool: bool = True
 
@@ -30,6 +37,17 @@ class Settings(BaseSettings):
     db_statement_timeout_ms: int = 15_000
     db_query_row_limit: int = 10_000
     db_page_size_max: int = 1_000
+
+    @property
+    def database_url(self) -> URL:
+        return URL.create(
+            "postgresql+asyncpg",
+            username=self.db_user,
+            password=self.db_password,
+            host=self.db_host,
+            port=self.db_port,
+            database=self.db_name,
+        )
 
     # Built SPA served by the API (single-container deployment).
     static_dir: Path | None = None
