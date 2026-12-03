@@ -425,6 +425,13 @@ def _rich_text(cell: dict[str, Any]) -> str | None:
 
 
 def _apply_style(target: Cell, style: dict[str, Any]) -> None:
+    """Apply the style fields present in a Univer style snapshot to a cell.
+
+    Cell.font/fill/alignment/number_format/border are writable style descriptors and
+    the documented openpyxl API. Do not replace them with target.style.*: Cell.style
+    is a read-only proxy (or the name of a named style), and assigning a whole
+    NamedStyle resets every component the snapshot does not mention.
+    """
     if not style:
         return
     font_kwargs: dict[str, Any] = {}
