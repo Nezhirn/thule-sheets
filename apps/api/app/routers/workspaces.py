@@ -5,7 +5,8 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import delete, select
 
 from app.deps import CurrentUser, SessionDep, require_workspace_role
-from app.models import Role, User, Workspace, WorkspaceMember
+from app.live import broker
+from app.models import Role, User, Workbook, Workspace, WorkspaceMember
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
@@ -124,8 +125,12 @@ async def delete_workspace(workspace_id: uuid.UUID, user: CurrentUser, session: 
     workspace = await session.get_one(Workspace, workspace_id)
     if workspace.is_personal:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Personal workspace cannot be deleted")
+    workbook_ids = list(
+        await session.scalars(select(Workbook.id).where(Workbook.workspace_id == workspace_id))
+    )
     await session.delete(workspace)
     await session.commit()
+    broker.close_workbooks(workbook_ids, "Пространство удалено")
 
 
 @router.get("/{workspace_id}/members")
@@ -177,3 +182,8 @@ async def remove_member(
         )
     )
     await session.commit()
+    # Revoke open live sockets right away; the periodic re-check stays as a safety net.
+    workbook_ids = list(
+        await session.scalars(select(Workbook.id).where(Workbook.workspace_id == workspace_id))
+    )
+    broker.revoke(workbook_ids, user_id, "Доступ к пространству отозван")

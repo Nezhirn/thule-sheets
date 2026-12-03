@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deps import CurrentUser, SessionDep, load_workbook, require_workspace_role
+from app.live import broker
 from app.models import (
     ROLE_RANK,
     Favorite,
@@ -274,6 +275,7 @@ async def delete_workbook(workbook_id: uuid.UUID, user: CurrentUser, session: Se
     await require_workspace_role(session, workbook.workspace_id, user, Role.editor)
     await session.delete(workbook)
     await session.commit()
+    broker.close_workbooks([workbook_id], "Книга удалена")
 
 
 @router.put("/{workbook_id}/favorite", status_code=status.HTTP_204_NO_CONTENT)
@@ -494,3 +496,4 @@ async def delete_share(
         )
     )
     await session.commit()
+    broker.revoke([workbook_id], user_id, "Доступ к книге отозван")

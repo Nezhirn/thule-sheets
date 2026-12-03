@@ -27,6 +27,7 @@ import json
 import logging
 import uuid
 from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import suppress
 from typing import Any
 
@@ -314,6 +315,48 @@ class LiveBroker:
         room.pop(peer_id, None)
         if not room:
             self.rooms.pop(workbook_id, None)
+
+    def _drop_peer(
+        self,
+        workbook_id: uuid.UUID,
+        peer_id: str,
+        peer: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> None:
+        peer["role"] = None
+        with suppress(Exception):
+            peer["send"](payload)
+        close = peer.get("close")
+        if close is not None:
+            with suppress(Exception):
+                close()
+        self.leave(workbook_id, peer_id)
+
+    def revoke(self, workbook_ids: Iterable[uuid.UUID], user_id: uuid.UUID, reason: str) -> int:
+        """Close the user's live sessions immediately (workspace/share removal)."""
+        closed = 0
+        for workbook_id in workbook_ids:
+            for peer_id, peer in list(self.rooms.get(workbook_id, {}).items()):
+                if peer.get("user_id") == user_id:
+                    self._drop_peer(
+                        workbook_id,
+                        peer_id,
+                        peer,
+                        {"type": "access-revoked", "message": reason},
+                    )
+                    closed += 1
+        return closed
+
+    def close_workbooks(self, workbook_ids: Iterable[uuid.UUID], reason: str) -> int:
+        """Close every live session of deleted workbooks."""
+        closed = 0
+        for workbook_id in workbook_ids:
+            for peer_id, peer in list(self.rooms.get(workbook_id, {}).items()):
+                self._drop_peer(
+                    workbook_id, peer_id, peer, {"type": "live-off", "message": reason}
+                )
+                closed += 1
+        return closed
 
     def peers(self, workbook_id: uuid.UUID) -> list[str]:
         names = [p.get("name") or "?" for p in self.rooms.get(workbook_id, {}).values()]

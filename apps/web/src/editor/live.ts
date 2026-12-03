@@ -8,6 +8,7 @@
  */
 import { CommandType } from '@univerjs/core';
 
+import { contiguousLastRev } from './liveRevision';
 import type { FUniver } from './univer';
 
 export type LiveState = 'connecting' | 'on' | 'reconnecting' | 'off' | 'error';
@@ -58,6 +59,7 @@ export class LiveSession {
   private retry = 0;
   private retryTimer: number | undefined;
   private closed = false;
+  private reloadPending = false;
   private disposers: Array<() => void> = [];
   private readonly clientId = crypto.randomUUID();
   private baseRev: number;
@@ -168,28 +170,22 @@ export class LiveSession {
         if (message.reload) {
           // Operations this client missed were compacted into a newer snapshot; applying
           // the journal alone would leave it behind and later overwrite that snapshot.
-          this.closed = true;
-          try {
-            this.socket?.close(1000, 'reload');
-          } catch {
-            // already closed
-          }
-          this.options.onStatus({ state: 'reconnecting', users, message: 'Перечитываю книгу' });
-          this.options.onReload?.();
+          this.requestReload('Перечитываю книгу', users);
           return;
         }
         this.options.onStatus({ state: 'on', users });
-        this.applyOps(message.ops as Array<{ rev: number; op: Operation }> | undefined);
+        this.applyOps(
+          message.ops as Array<{ rev: number; op: Operation }> | undefined,
+          message.client_id === this.clientId,
+          users,
+        );
         break;
       }
       case 'ops': {
-        const ops = message.ops as Array<{ rev: number; op: Operation }> | undefined;
-        if (message.client_id === this.clientId) {
-          // Our own operations come back from the broker; only track the revision.
-          for (const item of ops ?? []) this.lastRev = Math.max(this.lastRev, item.rev);
-        } else {
-          this.applyOps(ops);
-        }
+        this.applyOps(
+          message.ops as Array<{ rev: number; op: Operation }> | undefined,
+          message.client_id === this.clientId,
+        );
         break;
       }
       case 'presence': {
@@ -200,11 +196,16 @@ export class LiveSession {
       case 'compacted': {
         const rev = Number(message.rev ?? 0);
         const opRev = Number(message.op_rev ?? 0);
+        if (opRev > this.lastRev) {
+          // The snapshot contains operations this tab never applied: adopting its numbers
+          // would let a stale document pass the server checks later.
+          this.requestReload('Пропущены правки — перечитываю книгу', []);
+          return;
+        }
         if (rev > 0) {
           this.baseRev = rev;
           this.options.onServerRev?.(rev);
         }
-        this.lastRev = Math.max(this.lastRev, opRev);
         break;
       }
       case 'access-revoked':
@@ -237,23 +238,58 @@ export class LiveSession {
     }
   }
 
-  private applyOps(ops: Array<{ rev: number; op: Operation }> | undefined): void {
+  private applyOps(
+    ops: Array<{ rev: number; op: Operation }> | undefined,
+    own: boolean,
+    users: string[] = [],
+  ): void {
     if (!ops?.length) return;
-    const { api } = this.options;
-    for (const item of ops) {
-      if (!item || !item.op || typeof item.rev !== 'number') continue;
-      this.lastRev = Math.max(this.lastRev, item.rev);
-      // The sender already has this state: applying it again would be a no-op at best.
-      try {
-        void api.executeCommand(item.op.id, item.op.params, { fromCollab: true });
-      } catch (error) {
-        this.options.onNotice?.(
-          `Не удалось применить чужую правку: ${(error as Error).message}`,
-          'error',
-        );
-      }
+    const items = ops.filter(
+      (item): item is { rev: number; op: Operation } =>
+        Boolean(item) && Boolean(item.op) && typeof item.rev === 'number',
+    );
+    if (!items.length) return;
+    const next = contiguousLastRev(this.lastRev, items.map((item) => item.rev));
+    if (next === null) {
+      // A revision is missing: applying what we have would leave a hole that a later
+      // snapshot could silently overwrite.
+      this.requestReload('Пропущены правки — перечитываю книгу', users);
+      return;
     }
-    this.options.onRemoteChange();
+    const { api } = this.options;
+    let applied = false;
+    for (const item of items.sort((a, b) => a.rev - b.rev)) {
+      if (item.rev <= this.lastRev) continue;
+      if (!own) {
+        try {
+          const ok = api.syncExecuteCommand(item.op.id, item.op.params, { fromCollab: true });
+          if (ok === false) throw new Error('операция не применена');
+          applied = true;
+        } catch (error) {
+          this.options.onNotice?.(
+            `Не удалось применить чужую правку: ${(error as Error).message}`,
+            'error',
+          );
+          this.requestReload('Не удалось применить правку — перечитываю книгу', users);
+          return;
+        }
+      }
+      this.lastRev = item.rev;
+    }
+    if (applied) this.options.onRemoteChange();
+  }
+
+  private requestReload(message: string, users: string[]): void {
+    if (this.reloadPending || this.closed) return;
+    this.reloadPending = true;
+    this.closed = true;
+    try {
+      this.socket?.close(1000, 'reload');
+    } catch {
+      // already closed
+    }
+    this.options.onStatus({ state: 'reconnecting', users, message });
+    this.options.onReload?.();
   }
 
   close(): void {

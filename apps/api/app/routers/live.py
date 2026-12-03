@@ -261,12 +261,16 @@ async def live_socket(websocket: WebSocket, workbook_id: uuid.UUID) -> None:
 
     peer = _Peer(websocket)
     peer.writer = asyncio.create_task(peer.run())
+    def close_socket() -> None:
+        asyncio.create_task(websocket.close(code=4403, reason="access revoked"))
+
     peer_info: dict[str, Any] = {
         "name": user_name,
         "send": peer.send,
         "user_id": user_id,
         "role": role,
         "can_edit": can_edit,
+        "close": close_socket,
     }
     broker.join(workbook_id, client_id, peer_info)
 
