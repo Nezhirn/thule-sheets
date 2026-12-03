@@ -11,6 +11,7 @@ export interface Workspace {
   name: string;
   icon: string;
   is_personal: boolean;
+  is_default: boolean;
   role: Role;
 }
 
@@ -38,6 +39,10 @@ export interface WorkbookDetail {
   saved_at: string;
   saved_by: string | null;
   saved_by_id: string | null;
+  // Realtime collaboration: opt-in per workbook, op_rev is the journal revision
+  // the saved snapshot includes.
+  live_mode: boolean;
+  op_rev: number;
   // Univer IWorkbookData
   snapshot: Record<string, unknown>;
   updated_at: string;
@@ -161,6 +166,17 @@ export interface RowsPage {
 
 export type RowKey = Record<string, string | null>;
 
+export interface DbComputedColumn {
+  name: string;
+  formula: string;
+}
+
+export interface DbViewInput {
+  name: string;
+  columns: DbComputedColumn[];
+  replace?: boolean;
+}
+
 export interface DbChanges {
   updates: Array<{ pk: RowKey; values: Record<string, string | null>; expected: Record<string, string | null> }>;
   inserts: Array<{ values: Record<string, string | null> }>;
@@ -259,6 +275,11 @@ export const api = {
   workspaces: () => request<Workspace[]>('GET', '/workspaces'),
   createWorkspace: (name: string, icon = 'folder') =>
     request<Workspace>('POST', '/workspaces', { name, icon }),
+  /** Null falls back to the personal workspace. */
+  setDefaultWorkspace: (workspaceId: string | null) =>
+    request<{ workspace_id: string | null }>('PUT', '/workspaces/default', {
+      workspace_id: workspaceId,
+    }),
 
   workbooks: (params: { view?: string; workspace_id?: string; q?: string }) =>
     request<WorkbookItem[]>('GET', `/workbooks${query(params)}`),
@@ -272,6 +293,14 @@ export const api = {
     request<void>(favorite ? 'PUT' : 'DELETE', `/workbooks/${id}/favorite`),
   saveSnapshot: (id: string, baseRev: number, snapshot: unknown, force = false) =>
     request<SaveResult>('PUT', `/workbooks/${id}/snapshot`, { base_rev: baseRev, snapshot, force }),
+  setLiveMode: (id: string, enabled: boolean) =>
+    request<{ live_mode: boolean; op_rev: number }>('PATCH', `/workbooks/${id}/live`, { enabled }),
+  /** Background compaction of a live session: snapshot + applied journal revision. */
+  saveLiveState: (id: string, baseOpRev: number, snapshot: unknown) =>
+    request<{ rev: number; op_rev: number; saved_at: string }>('POST', `/workbooks/${id}/live-state`, {
+      base_op_rev: baseOpRev,
+      snapshot,
+    }),
   shares: (id: string) => request<Share[]>('GET', `/workbooks/${id}/shares`),
   share: (id: string, email: string, role: 'viewer' | 'editor') =>
     request<Share>('PUT', `/workbooks/${id}/shares`, { email, role }),
@@ -348,6 +377,25 @@ export const api = {
       'POST',
       `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/rows/delete`,
       { keys },
+    ),
+  computedColumns: (id: string, schema: string, table: string) =>
+    request<DbComputedColumn[]>(
+      'GET',
+      `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/computed-columns`,
+    ),
+  /** Replace the computed columns remembered for this table sheet. */
+  saveComputedColumns: (id: string, schema: string, table: string, columns: DbComputedColumn[]) =>
+    request<DbComputedColumn[]>(
+      'PUT',
+      `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/computed-columns`,
+      { columns },
+    ),
+  /** Save computed columns of a table sheet as a database view. */
+  createView: (id: string, schema: string, table: string, body: DbViewInput) =>
+    request<{ schema: string; name: string; columns: string[] }>(
+      'POST',
+      `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/views`,
+      body,
     ),
   query: (id: string, sql: string, limit?: number) =>
     request<QueryResult>('POST', `/connections/${id}/query`, { sql, limit }),

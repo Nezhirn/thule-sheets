@@ -20,6 +20,7 @@ import {
   useToast,
 } from '../components/ui';
 import { commands, EMPTY_SELECTION, readSelection, type SelectionState } from '../editor/actions';
+import { LiveSession, type LiveStatus } from '../editor/live';
 import { trackChanges } from '../editor/changes';
 import { InsertFromDbDialog, ShareDialog, VersionsDialog } from '../editor/dialogs';
 import { FormulaBar } from '../editor/FormulaBar';
@@ -53,6 +54,8 @@ export function WorkbookPage() {
 
   const container = useRef<HTMLDivElement>(null);
   const handle = useRef<UniverHandle | null>(null);
+  /** Editor API is mirrored in a ref so background compaction never depends on render order. */
+  const apiRef = useRef<FUniver | null>(null);
   // Revision the local copy is based on; sent with every save to detect concurrent saves.
   const baseRev = useRef(0);
   // Bumped on every local edit, so a save does not clear edits made while it was in flight.
@@ -75,8 +78,18 @@ export function WorkbookPage() {
   const [favorite, setFavorite] = useState<boolean | null>(null);
   useEffect(() => setFavorite(null), [id]);
   const [rebuilding, setRebuilding] = useState(false);
+  const liveRef = useRef<LiveSession | null>(null);
+  const [live, setLive] = useState<LiveStatus>({ state: 'off', users: [] });
+  const compactTimer = useRef<number | undefined>(undefined);
+  const scheduleRef = useRef<() => void>(() => undefined);
 
   const readOnly = role === 'viewer';
+  // The live callbacks are created once for the editor; read the current role through a ref.
+  const roleRef = useRef(role);
+  useEffect(() => {
+    roleRef.current = role;
+  }, [role]);
+  const liveOn = live.state === 'on' || live.state === 'reconnecting' || live.state === 'connecting';
 
   const refreshUi = useCallback((api: FUniver) => {
     const workbook = api.getActiveWorkbook();
@@ -91,6 +104,69 @@ export function WorkbookPage() {
       // zoom facade is part of sheets-ui
     }
   }, []);
+
+  // ------------------------------------------------------------ live collaboration
+
+  const openLive = useCallback(
+    (api: FUniver, since: number) => {
+      liveRef.current?.close();
+      liveRef.current = new LiveSession({
+        workbookId: id,
+        api,
+        since,
+        onStatus: setLive,
+        onRemoteChange: () => {
+          // Remote edits are part of the local document until the next compaction.
+          changeSeq.current += 1;
+          setDirty(true);
+          scheduleRef.current();
+        },
+        onNotice: (message, kind) => toast(message, kind),
+      });
+    },
+    [id, toast],
+  );
+
+  const closeLive = useCallback(() => {
+    liveRef.current?.close();
+    liveRef.current = null;
+    setLive({ state: 'off', users: [] });
+  }, []);
+
+  /** Write the snapshot and the applied journal revision; runs off the editing path. */
+  const compactLive = useCallback(async (): Promise<boolean> => {
+    const session = liveRef.current;
+    const workbook = apiRef.current?.getActiveWorkbook();
+    if (!session || !workbook || roleRef.current === 'viewer' || savingRef.current) return false;
+    window.clearTimeout(compactTimer.current);
+    const seq = changeSeq.current;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const result = await api.saveLiveState(id, session.lastRev, workbook.save());
+      baseRev.current = result.rev;
+      setSaved({ at: result.saved_at, by: user?.name ?? null });
+      setConflict(null);
+      if (changeSeq.current === seq) setDirty(false);
+      void queryClient.invalidateQueries({ queryKey: ['workbooks'] });
+      return true;
+    } catch (error) {
+      toast(`Не удалось сохранить live-правки: ${(error as Error).message}`, 'error');
+      return false;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }, [id, user?.name, queryClient, toast]);
+
+  const scheduleCompaction = useCallback(() => {
+    window.clearTimeout(compactTimer.current);
+    compactTimer.current = window.setTimeout(() => void compactLive(), 3000);
+  }, [compactLive]);
+
+  useEffect(() => {
+    scheduleRef.current = scheduleCompaction;
+  }, [scheduleCompaction]);
 
   // ------------------------------------------------------------ editor lifecycle
   useEffect(() => {
@@ -126,15 +202,28 @@ export function WorkbookPage() {
         : trackChanges(univerApi, () => {
             changeSeq.current += 1;
             setDirty(true);
+            scheduleRef.current();
           });
 
+    // A workbook that opted into live mode reconnects automatically; the websocket
+    // replays the operations newer than the saved snapshot.
+    if (data.live_mode) openLive(univerApi, data.op_rev ?? 0);
+
+    apiRef.current = univerApi;
     setUniver(univerApi);
     refreshUi(univerApi);
 
     return () => {
       window.clearTimeout(uiTimer);
+      window.clearTimeout(compactTimer.current);
       subscriptions.forEach((s) => s.dispose());
       stopTracking();
+      // Leave the document persisted before the editor goes away.
+      if (liveRef.current) {
+        void compactLive();
+        closeLive();
+      }
+      apiRef.current = null;
       setUniver(null);
       // Univer schedules work after dispose in StrictMode remounts; defer the teardown.
       window.setTimeout(() => h.dispose(), 0);
@@ -177,6 +266,39 @@ export function WorkbookPage() {
     [univer, readOnly, id, user?.name, queryClient, toast],
   );
 
+  /** Explicit save, or a live compaction when the session owns persistence. */
+  const persist = useCallback(
+    async (force = false): Promise<boolean> => {
+      if (liveRef.current) return compactLive();
+      return save(force);
+    },
+    [save, compactLive],
+  );
+
+  async function toggleLive() {
+    if (!univer || readOnly) return;
+    if (liveOn) {
+      await compactLive();
+      closeLive();
+      try {
+        await api.setLiveMode(id, false);
+      } catch (error) {
+        toast((error as Error).message, 'error');
+      }
+      return;
+    }
+    if (dirty) {
+      const ok = await persist();
+      if (!ok) return;
+    }
+    try {
+      const result = await api.setLiveMode(id, true);
+      openLive(univer, result.op_rev);
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    }
+  }
+
   /** Replace the local copy with the latest saved one, discarding unsaved edits. */
   const reload = useCallback(async () => {
     if (!univer) return;
@@ -203,10 +325,11 @@ export function WorkbookPage() {
   const [inverted, toggleInverted] = useInversion(univer);
 
   const saveShortcut = useCallback(() => {
-    if (dirty) void save();
-  }, [dirty, save]);
+    if (dirty) void persist();
+  }, [dirty, persist]);
   useSaveShortcut(saveShortcut, !readOnly);
-  const guard = useUnsavedGuard(dirty && !readOnly, save);
+  // In live mode the document saves itself in the background; beforeunload is enough.
+  const guard = useUnsavedGuard(dirty && !readOnly && !liveOn, persist);
 
   // ------------------------------------------------------------ actions
   function setZoomLevel(value: number) {
@@ -314,12 +437,16 @@ export function WorkbookPage() {
                   Переименовать
                 </MenuItem>
                 <MenuItem onSelect={() => setDialog('versions')}>История версий</MenuItem>
+                <MenuItem disabled={readOnly} onSelect={() => void toggleLive()}>
+                  {liveOn ? 'Выключить live-режим' : 'Включить live-режим'}
+                </MenuItem>
                 <MenuSeparator />
                 <MenuItem danger disabled={readOnly} onSelect={() => void remove()}>
                   Удалить
                 </MenuItem>
               </MenuContent>
             </Menu>
+            {liveOn && <LiveBadge status={live} />}
             <SaveStatus readOnly={readOnly} dirty={dirty} saving={saving} saved={saved} loaded={!!univer} />
           </div>
         </div>
@@ -331,7 +458,7 @@ export function WorkbookPage() {
                 icon={<Save className="size-[18px]" />}
                 loading={saving}
                 disabled={!univer || !dirty}
-                onClick={() => void save()}
+                onClick={() => void persist()}
                 className={clsx(dirty && 'ring-1 ring-accent/70')}
               >
                 Сохранить
@@ -351,7 +478,7 @@ export function WorkbookPage() {
       <div className="rounded-2xl bg-white/[0.02] hairline">
         <nav className="flex h-11 items-center gap-1 border-b border-line px-3 text-[15px]">
           <TopMenu label="Файл">
-            <MenuItem disabled={readOnly || !dirty} onSelect={() => void save()} shortcut="Ctrl+S">
+            <MenuItem disabled={readOnly || !dirty} onSelect={() => void persist()} shortcut="Ctrl+S">
               Сохранить
             </MenuItem>
             <MenuSeparator />
@@ -409,6 +536,10 @@ export function WorkbookPage() {
             <MenuItem disabled={readOnly} onSelect={run(commands.insertRowAfter)}>
               Строку ниже
             </MenuItem>
+            <MenuItem disabled={readOnly} onSelect={run((a) => commands.addRows(a, 100))}>
+              Добавить 100 строк
+            </MenuItem>
+            <MenuSeparator />
             <MenuItem disabled={readOnly} onSelect={run(commands.insertColBefore)}>
               Столбец слева
             </MenuItem>
@@ -641,5 +772,32 @@ function TopMenu({ label, children }: { label: string; children: ReactNode }) {
       </MenuTrigger>
       <MenuContent>{children}</MenuContent>
     </Menu>
+  );
+}
+
+function LiveBadge({ status }: { status: LiveStatus }) {
+  const label =
+    status.state === 'on'
+      ? status.users.length > 1
+        ? `Live · ${status.users.length}`
+        : 'Live'
+      : status.state === 'connecting'
+        ? 'Live: подключение…'
+        : status.state === 'reconnecting'
+          ? 'Live: переподключение…'
+          : status.state === 'error'
+            ? 'Live: нет связи'
+            : 'Live';
+  const tone =
+    status.state === 'on' ? 'text-ok' : status.state === 'error' ? 'text-bad' : 'text-warn';
+  const hint = status.users.length ? status.users.join(', ') : status.message ?? '';
+  return (
+    <span
+      title={hint}
+      className={clsx('flex shrink-0 items-center gap-1.5 rounded-full bg-white/[0.05] px-2.5 py-1 text-[12px]', tone)}
+    >
+      <span className={clsx('size-1.5 rounded-full', status.state === 'on' ? 'bg-ok' : 'bg-warn')} />
+      {label}
+    </span>
   );
 }

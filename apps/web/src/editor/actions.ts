@@ -160,6 +160,11 @@ export const commands = {
   subtractDecimal: (api: FUniver) => run(api, 'sheet.command.numfmt.subtract.decimal.command'),
   insertRowBefore: (api: FUniver) => run(api, 'sheet.command.insert-row-before'),
   insertRowAfter: (api: FUniver) => run(api, 'sheet.command.insert-row-after'),
+  /** Append blank rows at the end of the sheet (an empty sheet starts with 1000). */
+  addRows: (api: FUniver, count = 100) => {
+    const sheet = api.getActiveWorkbook()?.getActiveSheet();
+    if (sheet) sheet.insertRowsAfter(sheet.getMaxRows() - 1, count);
+  },
   insertColBefore: (api: FUniver) => run(api, 'sheet.command.insert-col-before'),
   insertColAfter: (api: FUniver) => run(api, 'sheet.command.insert-col-after'),
   removeRows: (api: FUniver) => run(api, 'sheet.command.remove-row-by-range'),
