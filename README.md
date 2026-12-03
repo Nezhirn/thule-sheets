@@ -28,6 +28,10 @@
 
 Подробности архитектуры и подключения плагинов — в [docs/providers.md](docs/providers.md).
 
+## Модульное ядро
+
+Сервер собран из ядра (`app/kernel`) и заменяемых модулей (`app/modules`): auth, workspaces, workbooks, files, live, connections, install. Любой модуль можно заменить плагином с тем же id через entry point `thule.modules` или `THULE_EXTRA_MODULES`, а также отключить через `THULE_DISABLED_MODULES`. Контракт, порядок загрузки и сервисный контейнер описаны в [docs/architecture.md](docs/architecture.md).
+
 ![Таблица PostgreSQL](docs/screenshots/database.png)
 
 ## Документация
