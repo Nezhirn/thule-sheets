@@ -354,6 +354,7 @@ def _parse_csv_value(raw: str) -> dict[str, Any] | None:
 
 
 def csv_to_snapshot(data: bytes, title: str) -> dict[str, Any]:
+    text = None
     for encoding in ("utf-8-sig", "cp1251"):
         try:
             text = data.decode(encoding)
