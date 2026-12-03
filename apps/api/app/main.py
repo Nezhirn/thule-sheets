@@ -11,7 +11,7 @@ from app.config import get_settings, validate_production
 from app.db import engine
 from app.live import broker
 from app.pg.pools import pools
-from app.routers import auth, connections, files, live, workbooks, workspaces
+from app.routers import auth, connections, files, install, live, workbooks, workspaces
 
 logging.basicConfig(level=logging.INFO)
 
@@ -38,6 +38,7 @@ def create_app() -> FastAPI:
 
     api = APIRouter(prefix="/api")
     api.include_router(auth.router)
+    api.include_router(install.router)
     api.include_router(workspaces.router)
     # files first: "/workbooks/import" must not be captured by "/workbooks/{id}".
     api.include_router(files.router)

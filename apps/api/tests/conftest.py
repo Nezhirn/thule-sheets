@@ -26,8 +26,8 @@ from app.pg.pools import pools  # noqa: E402
 API_DIR = Path(__file__).resolve().parents[1]
 RAW_DSN = TEST_DB.replace("postgresql+asyncpg://", "postgresql://")
 TABLES = (
-    "audit_log, db_connections, recent_views, favorites, workbook_shares, workbook_versions, "
-    "workbook_ops, workbooks, workspace_members, workspaces, users"
+    "audit_log, app_settings, db_connections, recent_views, favorites, workbook_shares, "
+    "workbook_versions, workbook_ops, workbooks, workspace_members, workspaces, users"
 )
 
 

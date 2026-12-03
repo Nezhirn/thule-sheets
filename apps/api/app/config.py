@@ -34,7 +34,12 @@ class Settings(BaseSettings):
     # Realtime collaboration. Workbooks opt in one by one; the server needs Redis for
     # cross-worker fan-out and for assigning operation revisions.
     live_enabled: bool = True
+    # auto: Redis when reachable, in-process broker otherwise; memory: never use Redis;
+    # redis: require Redis (the install page reports an error when it is down).
+    live_backend: Literal["auto", "memory", "redis"] = "auto"
     redis_url: str = "redis://127.0.0.1:6379/0"
+    # Optional secret that allows re-running /install on an existing installation.
+    install_token: str | None = None
     # How often queued live operations are written to PostgreSQL (one multi-row INSERT).
     live_flush_ms: int = 300
     # How long a client may wait before compacting applied operations into a snapshot.

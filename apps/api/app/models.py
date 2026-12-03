@@ -229,6 +229,18 @@ class TableComputedColumn(Base):
     created_at: Mapped[datetime] = _created_at()
 
 
+class AppSetting(Base):
+    """Runtime settings chosen by the install page (live backend, Redis URL, ...)."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    value: Mapped[Any] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (Index("ix_audit_log_target", "target_type", "target_id"),)
@@ -243,6 +255,7 @@ class AuditLog(Base):
 
 
 __all__ = [
+    "AppSetting",
     "AuditLog",
     "Base",
     "DbConnection",
