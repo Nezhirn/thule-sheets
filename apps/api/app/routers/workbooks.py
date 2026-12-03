@@ -275,7 +275,7 @@ async def delete_workbook(workbook_id: uuid.UUID, user: CurrentUser, session: Se
     await require_workspace_role(session, workbook.workspace_id, user, Role.editor)
     await session.delete(workbook)
     await session.commit()
-    broker.close_workbooks([workbook_id], "Книга удалена")
+    await broker.close_workbooks([workbook_id], "Книга удалена")
 
 
 @router.put("/{workbook_id}/favorite", status_code=status.HTTP_204_NO_CONTENT)
@@ -496,4 +496,4 @@ async def delete_share(
         )
     )
     await session.commit()
-    broker.revoke([workbook_id], user_id, "Доступ к книге отозван")
+    await broker.revoke([workbook_id], user_id, "Доступ к книге отозван")

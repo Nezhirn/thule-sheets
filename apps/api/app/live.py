@@ -38,6 +38,7 @@ from app.models import Workbook, WorkbookOp
 log = logging.getLogger(__name__)
 
 CHANNEL = "thule:live:channel:{workbook_id}"
+REVOKE_CHANNEL = "thule:live:revoke"
 REV_KEY = "thule:live:rev:{workbook_id}"
 MAX_OPS_PER_MESSAGE = 200
 MAX_PARAM_BYTES = 512 * 1024
@@ -79,6 +80,9 @@ class _Transport:
 
     async def publish(self, workbook_id: uuid.UUID, payload: dict[str, Any]) -> None:
         self.broker.deliver(workbook_id, payload)
+
+    async def publish_revoke(self, payload: dict[str, Any]) -> None:
+        """Broadcast an access change to the other workers (Redis only)."""
 
 
 class _MemoryTransport(_Transport):
@@ -177,21 +181,35 @@ class _RedisTransport(_Transport):
         with suppress(Exception):
             await self.client.publish(CHANNEL.format(workbook_id=workbook_id), message)
 
+    async def publish_revoke(self, payload: dict[str, Any]) -> None:
+        if self.client is None or not self.available:
+            return
+        message = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with suppress(Exception):
+            await self.client.publish(REVOKE_CHANNEL, message)
+
     async def _listen(self) -> None:
         assert self.client is not None
         pubsub = self.client.pubsub()
         await pubsub.psubscribe(CHANNEL.format(workbook_id="*"))
+        await pubsub.subscribe(REVOKE_CHANNEL)
         try:
             async for message in pubsub.listen():
-                if message.get("type") != "pmessage":
-                    continue
                 channel = str(message.get("channel", ""))
-                try:
-                    workbook_id = uuid.UUID(channel.rsplit(":", 1)[-1])
-                    payload = json.loads(message.get("data") or "{}")
-                except (ValueError, json.JSONDecodeError):
-                    continue
-                self.broker.deliver(workbook_id, payload)
+                kind = message.get("type")
+                if kind == "pmessage":
+                    try:
+                        workbook_id = uuid.UUID(channel.rsplit(":", 1)[-1])
+                        payload = json.loads(message.get("data") or "{}")
+                    except (ValueError, json.JSONDecodeError, TypeError):
+                        continue
+                    self.broker.deliver(workbook_id, payload)
+                elif kind == "message" and channel == REVOKE_CHANNEL:
+                    try:
+                        payload = json.loads(message.get("data") or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    self.broker.apply_revoke(payload)
         finally:
             with suppress(Exception):
                 await pubsub.aclose()
@@ -332,8 +350,9 @@ class LiveBroker:
                 close()
         self.leave(workbook_id, peer_id)
 
-    def revoke(self, workbook_ids: Iterable[uuid.UUID], user_id: uuid.UUID, reason: str) -> int:
-        """Close the user's live sessions immediately (workspace/share removal)."""
+    def _revoke_local(
+        self, workbook_ids: Iterable[uuid.UUID], user_id: uuid.UUID, reason: str
+    ) -> int:
         closed = 0
         for workbook_id in workbook_ids:
             for peer_id, peer in list(self.rooms.get(workbook_id, {}).items()):
@@ -347,8 +366,7 @@ class LiveBroker:
                     closed += 1
         return closed
 
-    def close_workbooks(self, workbook_ids: Iterable[uuid.UUID], reason: str) -> int:
-        """Close every live session of deleted workbooks."""
+    def _close_workbooks_local(self, workbook_ids: Iterable[uuid.UUID], reason: str) -> int:
         closed = 0
         for workbook_id in workbook_ids:
             for peer_id, peer in list(self.rooms.get(workbook_id, {}).items()):
@@ -357,6 +375,56 @@ class LiveBroker:
                 )
                 closed += 1
         return closed
+
+    async def revoke(
+        self, workbook_ids: Iterable[uuid.UUID], user_id: uuid.UUID, reason: str
+    ) -> int:
+        """Close the user's live sessions on every worker (workspace/share removal)."""
+        ids = list(workbook_ids)
+        closed = self._revoke_local(ids, user_id, reason)
+        if self._transport is not None:
+            with suppress(Exception):
+                await self._transport.publish_revoke(
+                    {
+                        "kind": "user",
+                        "workbook_ids": [str(item) for item in ids],
+                        "user_id": str(user_id),
+                        "reason": reason,
+                    }
+                )
+        return closed
+
+    async def close_workbooks(self, workbook_ids: Iterable[uuid.UUID], reason: str) -> int:
+        """Close every live session of deleted workbooks on every worker."""
+        ids = list(workbook_ids)
+        closed = self._close_workbooks_local(ids, reason)
+        if self._transport is not None:
+            with suppress(Exception):
+                await self._transport.publish_revoke(
+                    {
+                        "kind": "workbooks",
+                        "workbook_ids": [str(item) for item in ids],
+                        "reason": reason,
+                    }
+                )
+        return closed
+
+    def apply_revoke(self, payload: dict[str, Any]) -> int:
+        """Apply a revocation published by another worker."""
+        try:
+            ids = [uuid.UUID(str(item)) for item in payload.get("workbook_ids", [])]
+        except (ValueError, TypeError):
+            return 0
+        reason = str(payload.get("reason") or "Доступ отозван")
+        if payload.get("kind") == "user":
+            try:
+                user_id = uuid.UUID(str(payload.get("user_id")))
+            except (ValueError, TypeError):
+                return 0
+            return self._revoke_local(ids, user_id, reason)
+        if payload.get("kind") == "workbooks":
+            return self._close_workbooks_local(ids, reason)
+        return 0
 
     def peers(self, workbook_id: uuid.UUID) -> list[str]:
         names = [p.get("name") or "?" for p in self.rooms.get(workbook_id, {}).values()]

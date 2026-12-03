@@ -342,8 +342,9 @@ async def live_socket(websocket: WebSocket, workbook_id: uuid.UUID) -> None:
                         peer.send({"type": "error", "message": "live mode is unavailable"})
                         break
                     floor = max(floor, rev)
-                    broker.enqueue(workbook_id, rev, user_id, op)
-                    sent.append({"rev": rev, "op": op})
+                    stored = {**op, "client_id": client_id}
+                    broker.enqueue(workbook_id, rev, user_id, stored)
+                    sent.append({"rev": rev, "op": stored})
                 if sent:
                     await broker.broadcast(
                         workbook_id,
