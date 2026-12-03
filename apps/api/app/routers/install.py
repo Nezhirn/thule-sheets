@@ -6,6 +6,7 @@ installation it requires THULE_INSTALL_TOKEN, passed in the body or X-Install-To
 
 from __future__ import annotations
 
+import secrets
 from contextlib import suppress
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -57,15 +58,13 @@ async def _user_count(session: SessionDep) -> int:
     return int(await session.scalar(select(func.count()).select_from(User)) or 0)
 
 
-async def _can_configure(
-    session: SessionDep, token: str | None, header_token: str | None = None
-) -> bool:
-    if await _user_count(session) == 0:
-        # Nothing is installed yet: the page is open so the operator can choose.
-        return True
+def _can_configure(token: str | None, header_token: str | None = None) -> bool:
+    """The install token is required from the first run, not only after the first user."""
     expected = get_settings().install_token
     provided = token or header_token
-    return bool(expected) and provided == expected
+    if not expected or not provided:
+        return False
+    return secrets.compare_digest(provided, expected)
 
 
 async def _status(session: SessionDep, token: str | None = None) -> InstallStatus:
@@ -74,7 +73,7 @@ async def _status(session: SessionDep, token: str | None = None) -> InstallStatu
     return InstallStatus(
         installed=users > 0 or await install_completed(),
         users=users,
-        can_configure=await _can_configure(session, token),
+        can_configure=_can_configure(token),
         live_backend=configured,
         effective_backend=broker.backend if broker.available else "off",
         live_available=broker.available,
@@ -121,7 +120,7 @@ async def test_redis(
     session: SessionDep,
     x_install_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    if not await _can_configure(session, data.token, x_install_token):
+    if not _can_configure(data.token, x_install_token):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Установка уже выполнена")
     url = _check_url(data.redis_url)
     await _ping_redis(url)
@@ -134,7 +133,7 @@ async def configure(
     session: SessionDep,
     x_install_token: str | None = Header(default=None),
 ) -> InstallStatus:
-    if not await _can_configure(session, data.token, x_install_token):
+    if not _can_configure(data.token, x_install_token):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Установка уже выполнена")
     settings = get_settings()
     redis_url = (

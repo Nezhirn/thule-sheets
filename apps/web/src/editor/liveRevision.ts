@@ -14,3 +14,16 @@ export function contiguousLastRev(lastRev: number, revisions: number[]): number 
   }
   return current;
 }
+
+/**
+ * An operation is "own" only when its author matches this tab. Journal catch-up passes
+ * no fallback (old rows have no author and must be applied); a live broadcast passes the
+ * batch client id, because every operation in it came from that one tab.
+ */
+export function isOwnOperation(
+  opClientId: string | undefined,
+  fallbackClientId: string | undefined,
+  ownClientId: string,
+): boolean {
+  return (opClientId ?? fallbackClientId) === ownClientId;
+}

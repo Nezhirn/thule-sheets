@@ -130,7 +130,7 @@ async def delete_workspace(workspace_id: uuid.UUID, user: CurrentUser, session: 
     )
     await session.delete(workspace)
     await session.commit()
-    broker.close_workbooks(workbook_ids, "Пространство удалено")
+    await broker.close_workbooks(workbook_ids, "Пространство удалено")
 
 
 @router.get("/{workspace_id}/members")
@@ -186,4 +186,4 @@ async def remove_member(
     workbook_ids = list(
         await session.scalars(select(Workbook.id).where(Workbook.workspace_id == workspace_id))
     )
-    broker.revoke(workbook_ids, user_id, "Доступ к пространству отозван")
+    await broker.revoke(workbook_ids, user_id, "Доступ к пространству отозван")

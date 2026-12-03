@@ -6,6 +6,19 @@ from app.instance import INSTALL_COMPLETED_KEY, LIVE_BACKEND_KEY, get_setting
 from app.live import broker
 from tests.conftest import register
 
+TOKEN = "setup-secret"
+
+
+@pytest.fixture(autouse=True)
+def install_token() -> None:
+    settings = get_settings()
+    previous = settings.install_token
+    settings.install_token = TOKEN
+    try:
+        yield
+    finally:
+        settings.install_token = previous
+
 
 @pytest.fixture
 async def live_enabled() -> None:
@@ -18,16 +31,41 @@ async def live_enabled() -> None:
         settings.live_enabled = previous
 
 
-async def test_fresh_status_and_memory_backend(
+async def test_fresh_status_requires_the_install_token(
     client: httpx.AsyncClient, live_enabled: None
 ) -> None:
     status = (await client.get("/api/install/status")).json()
     assert status["installed"] is False
     assert status["users"] == 0
-    assert status["can_configure"] is True
+    # A fresh instance is not open to anonymous configuration.
+    assert status["can_configure"] is False
+
+    unlocked = (
+        await client.get(
+            "/api/install/status", headers={"X-Install-Token": TOKEN}
+        )
+    ).json()
+    assert unlocked["can_configure"] is True
+
+    assert (
+        await client.post(
+            "/api/install/test", json={"redis_url": "redis://127.0.0.1:1/0"}
+        )
+    ).status_code == 403
+    assert (
+        await client.post(
+            "/api/install/configure", json={"live_backend": "memory"}
+        )
+    ).status_code == 403
+    assert (
+        await client.post(
+            "/api/install/test",
+            json={"redis_url": "redis://127.0.0.1:1/0", "token": "wrong"},
+        )
+    ).status_code == 403
 
     response = await client.post(
-        "/api/install/configure", json={"live_backend": "memory"}
+        "/api/install/configure", json={"live_backend": "memory", "token": TOKEN}
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -46,7 +84,10 @@ async def test_install_locks_after_the_first_user(
     client: httpx.AsyncClient, live_enabled: None
 ) -> None:
     assert (
-        await client.post("/api/install/configure", json={"live_backend": "memory"})
+        await client.post(
+            "/api/install/configure",
+            json={"live_backend": "memory", "token": TOKEN},
+        )
     ).status_code == 200
 
     await register(client, "install-lock@example.com")
@@ -60,44 +101,47 @@ async def test_install_locks_after_the_first_user(
     )
     assert denied.status_code == 403
 
-    settings = get_settings()
-    previous = settings.install_token
-    settings.install_token = "setup-secret"
-    try:
-        allowed = await client.post(
-            "/api/install/configure",
-            json={"live_backend": "memory", "token": "setup-secret"},
-        )
-        assert allowed.status_code == 200, allowed.text
-        by_header = await client.get(
-            "/api/install/status", headers={"X-Install-Token": "setup-secret"}
-        )
-        assert by_header.json()["can_configure"] is True
-        via_body = await client.post(
-            "/api/install/test",
-            json={"redis_url": "redis://127.0.0.1:1/0", "token": "setup-secret"},
-        )
-        assert via_body.status_code == 400
-    finally:
-        settings.install_token = previous
+    allowed = await client.post(
+        "/api/install/configure",
+        json={"live_backend": "memory", "token": TOKEN},
+    )
+    assert allowed.status_code == 200, allowed.text
+    by_header = await client.get(
+        "/api/install/status", headers={"X-Install-Token": TOKEN}
+    )
+    assert by_header.json()["can_configure"] is True
+    via_body = await client.post(
+        "/api/install/test",
+        json={"redis_url": "redis://127.0.0.1:1/0", "token": TOKEN},
+    )
+    assert via_body.status_code == 400
 
 
 async def test_backend_validation(client: httpx.AsyncClient, live_enabled: None) -> None:
     invalid = await client.post(
-        "/api/install/configure", json={"live_backend": "auto"}
+        "/api/install/configure",
+        json={"live_backend": "auto", "token": TOKEN},
     )
     assert invalid.status_code == 422
 
     bad_url = await client.post(
         "/api/install/configure",
-        json={"live_backend": "redis", "redis_url": "http://127.0.0.1:6379"},
+        json={
+            "live_backend": "redis",
+            "redis_url": "http://127.0.0.1:6379",
+            "token": TOKEN,
+        },
     )
     assert bad_url.status_code == 400
     assert "redis://" in bad_url.json()["detail"]
 
     unreachable = await client.post(
         "/api/install/configure",
-        json={"live_backend": "redis", "redis_url": "redis://127.0.0.1:1/0"},
+        json={
+            "live_backend": "redis",
+            "redis_url": "redis://127.0.0.1:1/0",
+            "token": TOKEN,
+        },
     )
     assert unreachable.status_code == 400
     assert "Redis" in unreachable.json()["detail"]

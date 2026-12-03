@@ -1,11 +1,14 @@
+import asyncio
 import json
+import os
 import uuid
 
 import asyncpg
 import httpx
 import pytest
 
-from app.live import LiveBroker, broker, needs_reload, validate_ops
+from app.config import get_settings
+from app.live import LiveBroker, _Transport, broker, needs_reload, validate_ops
 from app.models import Role, WorkbookOp
 from app.routers.live import _access
 from tests.conftest import RAW_DSN, personal_workspace, register
@@ -137,7 +140,57 @@ async def test_access_is_rechecked_against_membership(client: httpx.AsyncClient)
     found, role = await _access(uuid.UUID(workbook["id"]), uuid.UUID(editor["id"]))
     assert found is not None and role is None
 
-def test_broker_revoke_closes_only_that_user() -> None:
+class RecordingTransport(_Transport):
+    name = "recording"
+
+    def __init__(self, live: LiveBroker) -> None:
+        super().__init__(live)
+        self.available = True
+        self.payloads: list[dict] = []
+
+    async def publish_revoke(self, payload: dict) -> None:
+        self.payloads.append(payload)
+
+
+async def test_revoke_is_published_to_the_other_workers() -> None:
+    live = LiveBroker()
+    transport = RecordingTransport(live)
+    live._transport = transport
+    workbook_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    closed: list[str] = []
+    live.join(
+        workbook_id,
+        "target",
+        {
+            "name": "Target",
+            "user_id": user_id,
+            "role": Role.editor,
+            "send": lambda payload: None,
+            "close": lambda: closed.append("target"),
+        },
+    )
+
+    assert await live.revoke([workbook_id], user_id, "revoked") == 1
+    assert closed == ["target"]
+    assert transport.payloads == [
+        {
+            "kind": "user",
+            "workbook_ids": [str(workbook_id)],
+            "user_id": str(user_id),
+            "reason": "revoked",
+        }
+    ]
+
+    assert await live.close_workbooks([workbook_id], "deleted") == 0
+    assert transport.payloads[-1] == {
+        "kind": "workbooks",
+        "workbook_ids": [str(workbook_id)],
+        "reason": "deleted",
+    }
+
+
+async def test_broker_revoke_closes_only_that_user() -> None:
     live = LiveBroker()
     workbook_id = uuid.uuid4()
     user_id = uuid.uuid4()
@@ -167,7 +220,7 @@ def test_broker_revoke_closes_only_that_user() -> None:
         },
     )
 
-    assert live.revoke([workbook_id], user_id, "revoked") == 1
+    assert await live.revoke([workbook_id], user_id, "revoked") == 1
     assert closed == ["target"]
     assert any(event["type"] == "access-revoked" for event in events)
     assert "target" not in live.rooms.get(workbook_id, {})
@@ -250,3 +303,46 @@ async def test_removing_a_member_closes_their_live_session(
         assert "live-peer" not in broker.rooms.get(workbook_id, {})
     finally:
         broker.leave(workbook_id, "live-peer")
+
+REDIS_URL = os.environ.get("THULE_TEST_REDIS_URL")
+
+
+@pytest.mark.skipif(not REDIS_URL, reason="THULE_TEST_REDIS_URL is not configured")
+async def test_redis_revoke_reaches_another_worker() -> None:
+    assert REDIS_URL is not None
+    settings = get_settings()
+    previous = settings.live_enabled
+    settings.live_enabled = True
+    first = LiveBroker()
+    second = LiveBroker()
+    try:
+        await first.configure("redis", REDIS_URL)
+        await second.configure("redis", REDIS_URL)
+        # Wait for both pub/sub listeners to subscribe.
+        await asyncio.sleep(0.2)
+        workbook_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        closed: list[str] = []
+        second.join(
+            workbook_id,
+            "remote-peer",
+            {
+                "name": "Remote",
+                "user_id": user_id,
+                "role": Role.editor,
+                "send": lambda payload: None,
+                "close": lambda: closed.append("remote-peer"),
+            },
+        )
+
+        await first.revoke([workbook_id], user_id, "revoked")
+        for _ in range(40):
+            if closed:
+                break
+            await asyncio.sleep(0.05)
+        assert closed == ["remote-peer"]
+        assert "remote-peer" not in second.rooms.get(workbook_id, {})
+    finally:
+        await first.stop()
+        await second.stop()
+        settings.live_enabled = previous

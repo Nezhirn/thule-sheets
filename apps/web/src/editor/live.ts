@@ -8,7 +8,7 @@
  */
 import { CommandType } from '@univerjs/core';
 
-import { contiguousLastRev } from './liveRevision';
+import { contiguousLastRev, isOwnOperation } from './liveRevision';
 import type { FUniver } from './univer';
 
 export type LiveState = 'connecting' | 'on' | 'reconnecting' | 'off' | 'error';
@@ -39,6 +39,8 @@ export interface LiveOptions {
 interface Operation {
   id: string;
   params: Record<string, unknown>;
+  /** Author tab; journal rows written before this field was added do not have it. */
+  client_id?: string;
 }
 
 const SEND_DELAY = 60;
@@ -176,7 +178,7 @@ export class LiveSession {
         this.options.onStatus({ state: 'on', users });
         this.applyOps(
           message.ops as Array<{ rev: number; op: Operation }> | undefined,
-          message.client_id === this.clientId,
+          undefined,
           users,
         );
         break;
@@ -184,7 +186,7 @@ export class LiveSession {
       case 'ops': {
         this.applyOps(
           message.ops as Array<{ rev: number; op: Operation }> | undefined,
-          message.client_id === this.clientId,
+          typeof message.client_id === 'string' ? message.client_id : undefined,
         );
         break;
       }
@@ -240,7 +242,7 @@ export class LiveSession {
 
   private applyOps(
     ops: Array<{ rev: number; op: Operation }> | undefined,
-    own: boolean,
+    fallbackClientId: string | undefined,
     users: string[] = [],
   ): void {
     if (!ops?.length) return;
@@ -260,6 +262,7 @@ export class LiveSession {
     let applied = false;
     for (const item of items.sort((a, b) => a.rev - b.rev)) {
       if (item.rev <= this.lastRev) continue;
+      const own = isOwnOperation(item.op.client_id, fallbackClientId, this.clientId);
       if (!own) {
         try {
           const ok = api.syncExecuteCommand(item.op.id, item.op.params, { fromCollab: true });

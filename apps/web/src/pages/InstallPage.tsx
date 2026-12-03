@@ -94,8 +94,10 @@ export function InstallPage() {
         ) : current && !current.can_configure ? (
           <div className="flex flex-col gap-4">
             <p className="rounded-xl bg-white/[0.04] p-3 text-[13px] text-fg-muted">
-              Установка уже выполнена. Чтобы изменить настройки live-режима, введите
-              установочный токен (<code>THULE_INSTALL_TOKEN</code>).
+              {current.installed
+                ? 'Установка уже выполнена. Чтобы изменить настройки live-режима, введите установочный токен.'
+                : 'Для первой настройки введите установочный токен сервера.'}{' '}
+              Токен задаётся в <code>THULE_INSTALL_TOKEN</code>.
             </p>
             <Field label="Установочный токен">
               <Input
