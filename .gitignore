@@ -10,5 +10,6 @@ __pycache__/
 *.log
 .e2e/
 .deploy/
+.idea/
 pytest.log
 vite-build.log
