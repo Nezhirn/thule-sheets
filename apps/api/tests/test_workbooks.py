@@ -205,3 +205,22 @@ async def test_restore_version_bumps_revision(client: httpx.AsyncClient) -> None
     # A copy opened before the restore can no longer overwrite it silently.
     stale = await client.put(url, json={"base_rev": 2, "snapshot": _snapshot("old")})
     assert stale.status_code == 409
+
+async def test_live_mode_is_off_and_unavailable_in_tests(client: httpx.AsyncClient) -> None:
+    await register(client, "live@example.com")
+    ws = await personal_workspace(client)
+    wb = (
+        await client.post("/api/workbooks", json={"workspace_id": ws, "title": "Live"})
+    ).json()
+    assert wb["live_mode"] is False and wb["op_rev"] == 0
+
+    # The test configuration turns live mode off: the toggle reports the server is unable.
+    response = await client.patch(f"/api/workbooks/{wb['id']}/live", json={"enabled": True})
+    assert response.status_code == 503
+
+    # Compaction is refused outside live mode as well.
+    response = await client.post(
+        f"/api/workbooks/{wb['id']}/live-state",
+        json={"base_op_rev": 0, "snapshot": wb["snapshot"]},
+    )
+    assert response.status_code == 409

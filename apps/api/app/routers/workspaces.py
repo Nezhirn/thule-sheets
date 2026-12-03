@@ -25,6 +25,7 @@ class WorkspaceOut(BaseModel):
     name: str
     icon: str
     is_personal: bool
+    is_default: bool = False
     role: Role
 
 
@@ -49,9 +50,32 @@ async def list_workspaces(user: CurrentUser, session: SessionDep) -> list[Worksp
         .order_by(Workspace.is_personal.desc(), Workspace.created_at)
     )
     return [
-        WorkspaceOut(id=w.id, name=w.name, icon=w.icon, is_personal=w.is_personal, role=role)
+        WorkspaceOut(
+            id=w.id,
+            name=w.name,
+            icon=w.icon,
+            is_personal=w.is_personal,
+            is_default=w.id == user.default_workspace_id,
+            role=role,
+        )
         for w, role in rows
     ]
+
+
+class DefaultWorkspaceIn(BaseModel):
+    workspace_id: uuid.UUID | None = None
+
+
+@router.put("/default")
+async def set_default_workspace(
+    data: DefaultWorkspaceIn, user: CurrentUser, session: SessionDep
+) -> dict[str, uuid.UUID | None]:
+    """Pick the workspace new workbooks and imports go to; null falls back to the personal one."""
+    if data.workspace_id is not None:
+        await require_workspace_role(session, data.workspace_id, user, Role.viewer)
+    user.default_workspace_id = data.workspace_id
+    await session.commit()
+    return {"workspace_id": user.default_workspace_id}
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -68,6 +92,7 @@ async def create_workspace(
         name=workspace.name,
         icon=workspace.icon,
         is_personal=False,
+        is_default=workspace.id == user.default_workspace_id,
         role=Role.owner,
     )
 
@@ -88,6 +113,7 @@ async def update_workspace(
         name=workspace.name,
         icon=workspace.icon,
         is_personal=workspace.is_personal,
+        is_default=workspace.id == user.default_workspace_id,
         role=role,
     )
 

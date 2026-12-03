@@ -31,6 +31,15 @@ class Settings(BaseSettings):
     db_query_row_limit: int = 10_000
     db_page_size_max: int = 1_000
 
+    # Realtime collaboration. Workbooks opt in one by one; the server needs Redis for
+    # cross-worker fan-out and for assigning operation revisions.
+    live_enabled: bool = True
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    # How often queued live operations are written to PostgreSQL (one multi-row INSERT).
+    live_flush_ms: int = 300
+    # How long a client may wait before compacting applied operations into a snapshot.
+    live_compact_ms: int = 3000
+
     # Built SPA served by the API (single-container deployment).
     static_dir: Path | None = None
 

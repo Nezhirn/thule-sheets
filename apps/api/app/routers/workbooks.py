@@ -62,6 +62,9 @@ class WorkbookOut(BaseModel):
     saved_at: datetime
     saved_by: str | None
     saved_by_id: uuid.UUID | None
+    # Realtime collaboration is opt-in; op_rev is the journal revision the snapshot includes.
+    live_mode: bool = False
+    op_rev: int = 0
     snapshot: dict[str, Any]
     updated_at: datetime
 
@@ -225,6 +228,8 @@ async def _workbook_out(
         saved_at=workbook.saved_at,
         saved_by=saved_by.name if saved_by else None,
         saved_by_id=workbook.saved_by,
+        live_mode=workbook.live_mode,
+        op_rev=workbook.op_rev,
         snapshot=workbook.snapshot,
         updated_at=workbook.updated_at,
     )

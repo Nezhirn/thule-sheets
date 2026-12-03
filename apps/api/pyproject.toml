@@ -16,6 +16,7 @@ dependencies = [
     "openpyxl>=3.1.5",
     "cryptography>=50",
     "python-multipart>=0.0.32",
+    "redis>=6.4",
 ]
 
 [project.optional-dependencies]
@@ -48,6 +49,8 @@ ignore = ["S101", "B008"]
 "app/config.py" = ["S105"]
 # Identifiers come from the catalog and are quoted; values are bound parameters.
 "app/pg/catalog.py" = ["S608"]
+# View DDL is built from parsed formulas: identifiers are quoted, literals escaped.
+"app/pg/views.py" = ["S608"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
