@@ -5,7 +5,8 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import delete, select
 
 from app.deps import CurrentUser, SessionDep, require_workspace_role
-from app.models import Role, User, Workspace, WorkspaceMember
+from app.live import broker
+from app.models import Role, User, Workbook, Workspace, WorkspaceMember
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
@@ -25,6 +26,7 @@ class WorkspaceOut(BaseModel):
     name: str
     icon: str
     is_personal: bool
+    is_default: bool = False
     role: Role
 
 
@@ -49,9 +51,32 @@ async def list_workspaces(user: CurrentUser, session: SessionDep) -> list[Worksp
         .order_by(Workspace.is_personal.desc(), Workspace.created_at)
     )
     return [
-        WorkspaceOut(id=w.id, name=w.name, icon=w.icon, is_personal=w.is_personal, role=role)
+        WorkspaceOut(
+            id=w.id,
+            name=w.name,
+            icon=w.icon,
+            is_personal=w.is_personal,
+            is_default=w.id == user.default_workspace_id,
+            role=role,
+        )
         for w, role in rows
     ]
+
+
+class DefaultWorkspaceIn(BaseModel):
+    workspace_id: uuid.UUID | None = None
+
+
+@router.put("/default")
+async def set_default_workspace(
+    data: DefaultWorkspaceIn, user: CurrentUser, session: SessionDep
+) -> dict[str, uuid.UUID | None]:
+    """Pick the workspace new workbooks and imports go to; null falls back to the personal one."""
+    if data.workspace_id is not None:
+        await require_workspace_role(session, data.workspace_id, user, Role.viewer)
+    user.default_workspace_id = data.workspace_id
+    await session.commit()
+    return {"workspace_id": user.default_workspace_id}
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -68,6 +93,7 @@ async def create_workspace(
         name=workspace.name,
         icon=workspace.icon,
         is_personal=False,
+        is_default=workspace.id == user.default_workspace_id,
         role=Role.owner,
     )
 
@@ -88,6 +114,7 @@ async def update_workspace(
         name=workspace.name,
         icon=workspace.icon,
         is_personal=workspace.is_personal,
+        is_default=workspace.id == user.default_workspace_id,
         role=role,
     )
 
@@ -98,8 +125,12 @@ async def delete_workspace(workspace_id: uuid.UUID, user: CurrentUser, session: 
     workspace = await session.get_one(Workspace, workspace_id)
     if workspace.is_personal:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Personal workspace cannot be deleted")
+    workbook_ids = list(
+        await session.scalars(select(Workbook.id).where(Workbook.workspace_id == workspace_id))
+    )
     await session.delete(workspace)
     await session.commit()
+    await broker.close_workbooks(workbook_ids, "Пространство удалено")
 
 
 @router.get("/{workspace_id}/members")
@@ -151,3 +182,8 @@ async def remove_member(
         )
     )
     await session.commit()
+    # Revoke open live sockets right away; the periodic re-check stays as a safety net.
+    workbook_ids = list(
+        await session.scalars(select(Workbook.id).where(Workbook.workspace_id == workspace_id))
+    )
+    await broker.revoke(workbook_ids, user_id, "Доступ к пространству отозван")

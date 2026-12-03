@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deps import CurrentUser, SessionDep, load_workbook, require_workspace_role
+from app.live import broker
 from app.models import (
     ROLE_RANK,
     Favorite,
@@ -62,6 +63,9 @@ class WorkbookOut(BaseModel):
     saved_at: datetime
     saved_by: str | None
     saved_by_id: uuid.UUID | None
+    # Realtime collaboration is opt-in; op_rev is the journal revision the snapshot includes.
+    live_mode: bool = False
+    op_rev: int = 0
     snapshot: dict[str, Any]
     updated_at: datetime
 
@@ -225,6 +229,8 @@ async def _workbook_out(
         saved_at=workbook.saved_at,
         saved_by=saved_by.name if saved_by else None,
         saved_by_id=workbook.saved_by,
+        live_mode=workbook.live_mode,
+        op_rev=workbook.op_rev,
         snapshot=workbook.snapshot,
         updated_at=workbook.updated_at,
     )
@@ -269,6 +275,7 @@ async def delete_workbook(workbook_id: uuid.UUID, user: CurrentUser, session: Se
     await require_workspace_role(session, workbook.workspace_id, user, Role.editor)
     await session.delete(workbook)
     await session.commit()
+    await broker.close_workbooks([workbook_id], "Книга удалена")
 
 
 @router.put("/{workbook_id}/favorite", status_code=status.HTTP_204_NO_CONTENT)
@@ -489,3 +496,4 @@ async def delete_share(
         )
     )
     await session.commit()
+    await broker.revoke([workbook_id], user_id, "Доступ к книге отозван")

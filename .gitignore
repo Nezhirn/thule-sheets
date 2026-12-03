@@ -8,3 +8,8 @@ __pycache__/
 .mypy_cache/
 .env
 *.log
+.e2e/
+.deploy/
+.idea/
+pytest.log
+vite-build.log

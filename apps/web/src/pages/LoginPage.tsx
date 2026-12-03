@@ -1,6 +1,6 @@
 import { Grid2x2 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { Navigate, useNavigate } from 'react-router';
+import { Link, Navigate, useNavigate } from 'react-router';
 
 import { api } from '../api/client';
 import { Button, Field, Input } from '../components/ui';
@@ -89,6 +89,9 @@ export function LoginPage() {
         >
           {mode === 'login' ? 'Нет аккаунта? Регистрация' : 'Уже есть аккаунт? Вход'}
         </button>
+        <Link to="/install" className="text-center text-[12px] text-fg-subtle hover:text-fg">
+          Первичная настройка сервера
+        </Link>
       </form>
     </div>
   );
