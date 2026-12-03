@@ -8,7 +8,8 @@
  */
 import { CommandType } from '@univerjs/core';
 
-import { contiguousLastRev, shouldApplyServerOperation } from './liveRevision';
+import { contiguousLastRev, isOwnOperation, isStructuralMutation } from './liveRevision';
+import { type LiveMeta, RowIndex, type SavedRowIds } from './liveRows';
 import type { FUniver } from './univer';
 
 export type LiveState = 'connecting' | 'on' | 'reconnecting' | 'off' | 'error';
@@ -34,6 +35,8 @@ export interface LiveOptions {
   /** Another client compacted the journal; adopt its snapshot revision. */
   onServerRev?: (rev: number) => void;
   onNotice?: (message: string, kind?: 'error' | 'success') => void;
+  /** Row ids persisted in the snapshot; new ids are generated for old snapshots. */
+  rowIds?: SavedRowIds | null;
 }
 
 interface Operation {
@@ -60,14 +63,17 @@ export class LiveSession {
   private timer: number | undefined;
   private retry = 0;
   private retryTimer: number | undefined;
+  private receiveChain: Promise<void> = Promise.resolve();
   private closed = false;
   private reloadPending = false;
   private disposers: Array<() => void> = [];
   private readonly clientId = crypto.randomUUID();
+  private readonly rowIndex: RowIndex;
   private baseRev: number;
   lastRev: number;
 
   constructor(private readonly options: LiveOptions) {
+    this.rowIndex = new RowIndex(this.options.api.getActiveWorkbook(), options.rowIds);
     this.lastRev = options.since;
     this.baseRev = options.baseRev;
     this.listen();
@@ -78,18 +84,52 @@ export class LiveSession {
     return this.clientId;
   }
 
+  get rowIds(): SavedRowIds {
+    return this.rowIndex.toJSON();
+  }
+
   private listen(): void {
     const { api } = this.options;
     const subscription = api.addEvent(api.Event.CommandExecuted, (event) => {
       if (event.type !== CommandType.MUTATION) return;
       if (!changesContent(event.id)) return;
+      // Structural rows are queued by the BeforeCommandExecute guard; they are not
+      // executed locally and must not be queued a second time here.
+      if (isStructuralMutation(event.id)) return;
       const options = (event.options ?? {}) as { onlyLocal?: boolean; fromCollab?: boolean; fromChangeset?: boolean };
       if (options.onlyLocal || options.fromCollab || options.fromChangeset) return;
       const unitId = (event.params as { unitId?: string } | undefined)?.unitId;
       if (unitId && unitId !== api.getActiveWorkbook()?.getId()) return;
-      this.enqueue({ id: event.id, params: (event.params ?? {}) as Record<string, unknown> });
+      const params = this.rowIndex.annotateCell(
+        (event.params ?? {}) as Record<string, unknown>,
+      );
+      this.enqueue({ id: event.id, params });
     });
     this.disposers.push(() => subscription.dispose());
+    // Structural edits are applied only when the server echoes them, so every tab sees
+    // the same order. Cell edits keep their optimistic application but carry stable row
+    // ids instead of positional indexes.
+    const structuralGuard = api.addEvent(api.Event.BeforeCommandExecute, (event) => {
+      if (!isStructuralMutation(event.id)) return;
+      const options = (event.options ?? {}) as { fromCollab?: boolean };
+      if (options.fromCollab) return;
+      event.cancel = true;
+      const params = (event.params ?? {}) as Record<string, unknown>;
+      const prepared = event.id.endsWith('.insert-row')
+        ? this.rowIndex.annotateInsert(params)
+        : event.id.endsWith('.remove-rows')
+          ? this.rowIndex.annotateRemove(params)
+          : null;
+      if (!prepared) {
+        this.options.onNotice?.(
+          'В live-режиме можно вставлять и удалять только строки; столбцы и листы меняйте до включения live',
+          'error',
+        );
+        return;
+      }
+      this.enqueue({ id: event.id, params: prepared });
+    });
+    this.disposers.push(() => structuralGuard.dispose());
   }
 
   private enqueue(op: Operation): void {
@@ -129,7 +169,12 @@ export class LiveSession {
       this.options.onStatus({ state: 'on', users: [] });
       this.flush();
     };
-    socket.onmessage = (event) => this.receive(event.data as string);
+    socket.onmessage = (event) => {
+      // Structural commands are async; process server messages strictly in order.
+      this.receiveChain = this.receiveChain
+        .then(() => this.receive(event.data as string))
+        .catch(() => undefined);
+    };
     socket.onclose = (event) => {
       if (this.closed) return;
       if (event.code === 4401 || event.code === 4403 || event.code === 4404 || event.code === 4409) {
@@ -159,7 +204,7 @@ export class LiveSession {
     this.retryTimer = window.setTimeout(() => this.connect(), delay);
   }
 
-  private receive(raw: string): void {
+  private async receive(raw: string): Promise<void> {
     let message: Record<string, unknown>;
     try {
       message = JSON.parse(raw) as Record<string, unknown>;
@@ -176,7 +221,7 @@ export class LiveSession {
           return;
         }
         this.options.onStatus({ state: 'on', users });
-        this.applyOps(
+        await this.applyOps(
           message.ops as Array<{ rev: number; op: Operation }> | undefined,
           undefined,
           users,
@@ -184,7 +229,7 @@ export class LiveSession {
         break;
       }
       case 'ops': {
-        this.applyOps(
+        await this.applyOps(
           message.ops as Array<{ rev: number; op: Operation }> | undefined,
           typeof message.client_id === 'string' ? message.client_id : undefined,
         );
@@ -240,11 +285,11 @@ export class LiveSession {
     }
   }
 
-  private applyOps(
+  private async applyOps(
     ops: Array<{ rev: number; op: Operation }> | undefined,
     fallbackClientId: string | undefined,
     users: string[] = [],
-  ): void {
+  ): Promise<void> {
     if (!ops?.length) return;
     const items = ops.filter(
       (item): item is { rev: number; op: Operation } =>
@@ -262,26 +307,41 @@ export class LiveSession {
     let applied = false;
     for (const item of items.sort((a, b) => a.rev - b.rev)) {
       if (item.rev <= this.lastRev) continue;
-      if (
-        shouldApplyServerOperation(
-          item.op.id,
-          item.op.client_id,
-          fallbackClientId,
-          this.clientId,
-        )
-      ) {
-        try {
-          const ok = api.syncExecuteCommand(item.op.id, item.op.params, { fromCollab: true });
-          if (ok === false) throw new Error('операция не применена');
-          applied = true;
-        } catch (error) {
-          this.options.onNotice?.(
-            `Не удалось применить чужую правку: ${(error as Error).message}`,
-            'error',
-          );
-          this.requestReload('Не удалось применить правку — перечитываю книгу', users);
-          return;
+      const params = item.op.params;
+      const meta = params.__live as LiveMeta | undefined;
+      const own = isOwnOperation(item.op.client_id, fallbackClientId, this.clientId);
+      // Old structural operations were applied locally before server order existed;
+      // skip their echo. New ones are deferred and always applied here.
+      if (own && isStructuralMutation(item.op.id) && !meta) {
+        this.lastRev = item.rev;
+        continue;
+      }
+      let clean = params;
+      if (meta?.kind === 'cell') {
+        const rewritten = this.rowIndex.rewriteCell(params);
+        if (rewritten.skipped) {
+          // Every target row was removed earlier in the server order.
+          this.lastRev = item.rev;
+          continue;
         }
+        clean = rewritten.params;
+      } else if (meta) {
+        const { __live: _meta, ...rest } = params;
+        clean = rest;
+      }
+      try {
+        const ok = await api.executeCommand(item.op.id, clean, { fromCollab: true });
+        if (ok === false) throw new Error('операция не применена');
+        if (meta?.kind === 'insert') this.rowIndex.applyInsert(clean, meta);
+        if (meta?.kind === 'remove') this.rowIndex.applyRemove(clean);
+        applied = true;
+      } catch (error) {
+        this.options.onNotice?.(
+          `Не удалось применить правку: ${(error as Error).message}`,
+          'error',
+        );
+        this.requestReload('Не удалось применить правку — перечитываю книгу', users);
+        return;
       }
       this.lastRev = item.rev;
     }

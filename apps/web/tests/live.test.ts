@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { contiguousLastRev, isOwnOperation, shouldApplyServerOperation } from '../src/editor/liveRevision.ts';
+import {
+  contiguousLastRev,
+  isOwnOperation,
+  isStructuralMutation,
+} from '../src/editor/liveRevision.ts';
+import { type LiveMeta, RowIndex } from '../src/editor/liveRows.ts';
 
 test('contiguous revisions advance one by one', () => {
   assert.equal(contiguousLastRev(3, [4, 5, 6]), 6);
@@ -37,71 +42,121 @@ test('own operations are recognised per author', () => {
   assert.equal(isOwnOperation(undefined, 'tab-a', 'tab-a'), true);
   assert.equal(isOwnOperation(undefined, 'tab-b', 'tab-a'), false);
 });
-type CellDoc = { value: string };
-
-function applySetRangeValues(doc: CellDoc, params: Record<string, unknown>) {
-  doc.value = String(params.value);
+function workbook(rows = 2) {
+  return {
+    getId: () => 'wb',
+    getSheets: () => [{ getSheetId: () => 's', getMaxRows: () => rows }],
+  };
 }
 
-function replayAsTab(
-  localValue: string,
-  ownClientId: string,
-  order: Array<{ rev: number; op: { id: string; params: Record<string, unknown>; client_id?: string } }>,
-): string {
-  const doc: CellDoc = { value: localValue };
-  for (const item of order) {
-    if (
-      shouldApplyServerOperation(
-        item.op.id,
-        item.op.client_id,
-        undefined,
-        ownClientId,
-      )
-    ) {
-      applySetRangeValues(doc, item.op.params);
-    }
-  }
-  return doc.value;
+function cellParams(row: number, value: string) {
+  return { unitId: 'wb', subUnitId: 's', cellValue: { [String(row)]: { 0: { v: value } } } };
 }
 
-test('two tabs editing one cell converge on the server order', () => {
-  const a = { id: 'sheet.mutation.set-range-values', params: { value: 'A' }, client_id: 'tab-a' };
-  const b = { id: 'sheet.mutation.set-range-values', params: { value: 'B' }, client_id: 'tab-b' };
-  const order = [
-    { rev: 1, op: a },
-    { rev: 2, op: b },
-  ];
-  assert.equal(contiguousLastRev(0, order.map((item) => item.rev)), 2);
+test('row ids survive an insert and address the same row on both tabs', () => {
+  const first = new RowIndex(workbook());
+  const second = new RowIndex(workbook());
+  const target = first.idAt('wb', 's', 0);
+  const cell = first.annotateCell(cellParams(0, 'edited'));
+  const insert = first.annotateInsert({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 0, endRow: 0 },
+  });
+  assert.ok(insert);
+  const meta = insert.__live as LiveMeta;
 
-  // Both tabs applied their own optimistic edit first, then replay the same server order.
-  assert.equal(replayAsTab('A', 'tab-a', order), 'B');
-  assert.equal(replayAsTab('B', 'tab-b', order), 'B');
-
-  // Whichever tab compacts the snapshot saves the same value.
-  const savedByFirst = replayAsTab('A', 'tab-a', order);
-  const savedBySecond = replayAsTab('B', 'tab-b', order);
-  assert.equal(savedByFirst, savedBySecond);
-  assert.equal(savedByFirst, order[1].op.params.value);
-
-  const reverse = [
-    { rev: 1, op: b },
-    { rev: 2, op: a },
-  ];
-  assert.equal(replayAsTab('A', 'tab-a', reverse), 'A');
-  assert.equal(replayAsTab('B', 'tab-b', reverse), 'A');
+  // Server order: insert first, then the cell edit created against old row 0.
+  first.applyInsert(insert, meta);
+  second.applyInsert(insert, meta);
+  const firstCell = first.rewriteCell(cell).params.cellValue as Record<string, unknown>;
+  const secondCell = second.rewriteCell(cell).params.cellValue as Record<string, unknown>;
+  assert.deepEqual(firstCell, secondCell);
+  assert.ok('1' in firstCell, 'the edited row moved to index 1');
+  assert.equal(first.indexOf('wb', 's', target), 1);
 });
 
-test('own structural mutations are not replayed', () => {
-  assert.equal(
-    shouldApplyServerOperation('sheet.mutation.insert-row', 'tab-a', undefined, 'tab-a'),
-    false,
-  );
-  assert.equal(
-    shouldApplyServerOperation('sheet.mutation.set-range-values', 'tab-a', undefined, 'tab-a'),
-    true,
-  );
-  assert.equal(
-    shouldApplyServerOperation('sheet.mutation.set-range-values', 'tab-b', undefined, 'tab-a'),
-    true,
+test('row ids resolve before an insert in the reverse server order', () => {
+  const first = new RowIndex(workbook());
+  const second = new RowIndex(workbook());
+  const cell = first.annotateCell(cellParams(1, 'edited'));
+  const insert = first.annotateInsert({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 0, endRow: 0 },
+  });
+  assert.ok(insert);
+  const meta = insert.__live as LiveMeta;
+
+  // Server order: cell edit first, row inserted after it.
+  const firstCell = first.rewriteCell(cell).params.cellValue as Record<string, unknown>;
+  const secondCell = second.rewriteCell(cell).params.cellValue as Record<string, unknown>;
+  assert.deepEqual(firstCell, secondCell);
+  assert.ok('1' in firstCell);
+  first.applyInsert(insert, meta);
+  second.applyInsert(insert, meta);
+  assert.deepEqual(first.rewriteCell(cell).params.cellValue, second.rewriteCell(cell).params.cellValue);
+});
+
+test('removing a row drops edits that target it', () => {
+  const rows = new RowIndex(workbook());
+  const cell = rows.annotateCell(cellParams(0, 'edited'));
+  const remove = rows.annotateRemove({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 0, endRow: 0 },
+  });
+  assert.ok(remove);
+  rows.applyRemove(remove);
+  assert.equal(rows.rewriteCell(cell).skipped, true);
+});
+
+test('two inserts applied in server order keep the same row order', () => {
+  const first = new RowIndex(workbook());
+  const second = new RowIndex(workbook());
+  const insertA = first.annotateInsert({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 0, endRow: 0 },
+  });
+  const insertB = second.annotateInsert({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 0, endRow: 0 },
+  });
+  assert.ok(insertA && insertB);
+  for (const insert of [insertA, insertB]) {
+    const meta = insert.__live as LiveMeta;
+    first.applyInsert(insert, meta);
+    second.applyInsert(insert, meta);
+  }
+  assert.equal(first.idAt('wb', 's', 0), second.idAt('wb', 's', 0));
+  assert.equal(first.idAt('wb', 's', 1), second.idAt('wb', 's', 1));
+});
+
+test('structural edits are detected in live mode', () => {
+  assert.equal(isStructuralMutation('sheet.mutation.insert-row'), true);
+  assert.equal(isStructuralMutation('sheet.mutation.remove-row'), true);
+  assert.equal(isStructuralMutation('sheet.mutation.remove-rows'), true);
+  assert.equal(isStructuralMutation('sheet.mutation.insert-col'), true);
+  assert.equal(isStructuralMutation('sheet.mutation.remove-col'), true);
+  assert.equal(isStructuralMutation('sheet.mutation.move-columns'), true);
+  assert.equal(isStructuralMutation('sheet.mutation.insert-sheet'), true);
+  assert.equal(isStructuralMutation('sheet.mutation.set-range-values'), false);
+  assert.equal(isStructuralMutation('sheet.mutation.set-worksheet-row-count'), false);
+});
+test('row ids survive a snapshot round-trip', () => {
+  const first = new RowIndex(workbook());
+  const insert = first.annotateInsert({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 0, endRow: 0 },
+  });
+  assert.ok(insert);
+  first.applyInsert(insert, insert.__live as LiveMeta);
+  const restored = new RowIndex(workbook(), first.toJSON());
+  assert.deepEqual(
+    [0, 1, 2].map((index) => restored.idAt('wb', 's', index)),
+    [0, 1, 2].map((index) => first.idAt('wb', 's', index)),
   );
 });
