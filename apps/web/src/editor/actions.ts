@@ -167,7 +167,18 @@ export const commands = {
   },
   insertColBefore: (api: FUniver) => run(api, 'sheet.command.insert-col-before'),
   insertColAfter: (api: FUniver) => run(api, 'sheet.command.insert-col-after'),
-  removeRows: (api: FUniver) => run(api, 'sheet.command.remove-row-by-range'),
+  removeRows: (api: FUniver) => {
+    const workbook = api.getActiveWorkbook();
+    const sheet = workbook?.getActiveSheet();
+    const range = activeRange(api)?.getRange();
+    if (workbook && sheet && range) {
+      run(api, 'sheet.command.remove-row-by-range', {
+        unitId: workbook.getId(),
+        subUnitId: sheet.getSheetId(),
+        range,
+      });
+    }
+  },
   removeCols: (api: FUniver) => run(api, 'sheet.command.remove-col-by-range'),
   sortAsc: (api: FUniver) => run(api, 'sheet.command.sort-range-asc'),
   sortDesc: (api: FUniver) => run(api, 'sheet.command.sort-range-desc'),
