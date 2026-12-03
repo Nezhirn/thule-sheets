@@ -1,5 +1,5 @@
 import uuid
-from typing import Annotated
+from typing import Annotated, cast
 
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import select
@@ -8,22 +8,30 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db import get_session
 from app.models import ROLE_RANK, Role, User, Workbook, WorkbookShare, WorkspaceMember
-from app.security import decode_access_token
+from app.services.auth import AuthService
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
 
-async def user_from_token(session: AsyncSession, token: str | None) -> User | None:
+def auth_service(request: Request) -> AuthService:
+    return cast(AuthService, request.app.state.container.get("auth.service"))
+
+
+async def user_from_token(
+    session: AsyncSession, token: str | None, auth: AuthService
+) -> User | None:
     if not token:
         return None
-    user_id = decode_access_token(token)
+    user_id = auth.read_token(token)
     if user_id is None:
         return None
     return await session.get(User, user_id)
 
 
 async def get_current_user(request: Request, session: SessionDep) -> User:
-    user = await user_from_token(session, request.cookies.get(get_settings().cookie_name))
+    user = await user_from_token(
+        session, request.cookies.get(get_settings().cookie_name), auth_service(request)
+    )
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
     return user

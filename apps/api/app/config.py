@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     # protect writes, this bounds how long a revoked reader still receives operations.
     live_auth_recheck_s: int = 10
 
+    # Modules loaded in addition to the built-ins (module:Class, comma separated) and
+    # built-in modules switched off by id. Plugins can replace a built-in with the same id.
+    extra_modules: str = ""
+    disabled_modules: str = ""
+
     # Built SPA served by the API (single-container deployment).
     static_dir: Path | None = None
 

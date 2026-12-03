@@ -198,10 +198,9 @@ async def live_socket(websocket: WebSocket, workbook_id: uuid.UUID) -> None:
         return
 
     token = websocket.cookies.get(settings.cookie_name)
-    user_id = None
-    from app.security import decode_access_token
 
-    user_id = decode_access_token(token) if token else None
+    auth = websocket.app.state.container.get("auth.service")
+    user_id = auth.read_token(token) if token else None
     if user_id is None:
         await websocket.close(code=4401, reason="not authenticated")
         return
