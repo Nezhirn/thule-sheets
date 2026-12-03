@@ -15,6 +15,9 @@ export interface LiveMeta {
   rows?: Record<string, string>;
   /** Ids of inserted or removed rows. */
   ids?: string[];
+  /** Neighbours of an insertion point, so a concurrent delete does not move it. */
+  beforeRowId?: string;
+  afterRowId?: string;
 }
 
 export interface WorksheetLike {
@@ -162,7 +165,35 @@ export class RowIndex {
     const count = Number.isInteger(start) && Number.isInteger(end) ? end - start + 1 : 0;
     if (count <= 0) return null;
     const ids = Array.from({ length: count }, () => crypto.randomUUID());
-    return { ...params, __live: { kind: "insert", ids } satisfies LiveMeta };
+    const unitId = String(params.unitId ?? "");
+    const sheetId = String(params.subUnitId ?? "");
+    const list = this.ids(unitId, sheetId);
+    return {
+      ...params,
+      __live: {
+        kind: "insert",
+        ids,
+        beforeRowId: list[start],
+        afterRowId: start > 0 ? list[start - 1] : undefined,
+      } satisfies LiveMeta,
+    };
+  }
+
+  /** Resolve an insertion point by its neighbour ids, not by the original index. */
+  insertStart(params: Record<string, unknown>, meta: LiveMeta): number {
+    const unitId = String(params.unitId ?? "");
+    const sheetId = String(params.subUnitId ?? "");
+    const list = this.ids(unitId, sheetId);
+    if (meta.beforeRowId) {
+      const index = list.indexOf(meta.beforeRowId);
+      if (index >= 0) return index;
+    }
+    if (meta.afterRowId) {
+      const index = list.indexOf(meta.afterRowId);
+      if (index >= 0) return index + 1;
+    }
+    const original = isRecord(params.range) ? Number(params.range.startRow) : 0;
+    return Math.max(0, Math.min(Number.isFinite(original) ? original : 0, list.length));
   }
 
   applyInsert(params: Record<string, unknown>, meta: LiveMeta): void {
