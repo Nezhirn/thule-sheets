@@ -192,3 +192,68 @@ test('row ids survive a snapshot round-trip', () => {
     [0, 1, 2].map((index) => first.idAt('wb', 's', index)),
   );
 });
+test('an insert between two rows survives a concurrent delete above it', () => {
+  const first = new RowIndex(workbook(3));
+  const second = new RowIndex(workbook(3));
+  const initial = [0, 1, 2].map((index) => first.idAt('wb', 's', index));
+  const insert = first.annotateInsert({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 2, endRow: 2 },
+  });
+  const remove = first.annotateRemove({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 0, endRow: 0 },
+  });
+  assert.ok(insert && remove);
+  const insertMeta = insert.__live as LiveMeta;
+  const removeMeta = remove.__live as LiveMeta;
+
+  // Server order: removal first, then the insert that was placed after old row 1.
+  for (const tab of [first, second]) {
+    for (const plan of tab.removeRanges(remove, removeMeta)) {
+      tab.applyRemoveRange(plan.unitId, plan.sheetId, plan.range.startRow, plan.range.endRow);
+    }
+  }
+  const startFirst = first.insertStart(insert, insertMeta);
+  const startSecond = second.insertStart(insert, insertMeta);
+  assert.equal(startFirst, 1);
+  assert.equal(startSecond, 1);
+  for (const tab of [first, second]) {
+    const start = tab.insertStart(insert, insertMeta);
+    tab.applyInsert({ ...insert, range: { startRow: start, endRow: start } }, insertMeta);
+  }
+  assert.equal(first.idAt('wb', 's', 1), insertMeta.ids?.[0]);
+  assert.equal(second.idAt('wb', 's', 1), insertMeta.ids?.[0]);
+  assert.equal(first.idAt('wb', 's', 2), initial[2]);
+  assert.equal(second.idAt('wb', 's', 2), initial[2]);
+});
+test('the same insert survives when it is delivered before the delete', () => {
+  const first = new RowIndex(workbook(3));
+  const second = new RowIndex(workbook(3));
+  const insert = first.annotateInsert({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 2, endRow: 2 },
+  });
+  const remove = first.annotateRemove({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 0, endRow: 0 },
+  });
+  assert.ok(insert && remove);
+  const insertMeta = insert.__live as LiveMeta;
+  const removeMeta = remove.__live as LiveMeta;
+
+  // Server order: insert at index 2, then removal of row 0 shifts it to 1.
+  for (const tab of [first, second]) {
+    const start = tab.insertStart(insert, insertMeta);
+    tab.applyInsert({ ...insert, range: { startRow: start, endRow: start } }, insertMeta);
+    for (const plan of tab.removeRanges(remove, removeMeta)) {
+      tab.applyRemoveRange(plan.unitId, plan.sheetId, plan.range.startRow, plan.range.endRow);
+    }
+  }
+  assert.equal(first.idAt('wb', 's', 1), insertMeta.ids?.[0]);
+  assert.equal(second.idAt('wb', 's', 1), insertMeta.ids?.[0]);
+});

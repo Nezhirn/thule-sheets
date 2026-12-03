@@ -329,6 +329,36 @@ export class LiveSession {
         const { __live: _meta, ...rest } = params;
         clean = rest;
       }
+      if (meta?.kind === 'insert' && meta.ids?.length) {
+        const original = params.range;
+        const start = this.rowIndex.insertStart(params, meta);
+        const range =
+          original && typeof original === 'object'
+            ? {
+                ...(original as Record<string, unknown>),
+                startRow: start,
+                endRow: start + meta.ids.length - 1,
+              }
+            : { startRow: start, endRow: start + meta.ids.length - 1 };
+        const insertParams = { ...clean, range };
+        try {
+          const ok = await api.executeCommand(item.op.id, insertParams, {
+            fromCollab: true,
+          });
+          if (ok === false) throw new Error('операция не применена');
+          this.rowIndex.applyInsert(insertParams, meta);
+          applied = true;
+        } catch (error) {
+          this.options.onNotice?.(
+            `Не удалось применить вставку: ${(error as Error).message}`,
+            'error',
+          );
+          this.requestReload('Не удалось применить правку — перечитываю книгу', users);
+          return;
+        }
+        this.lastRev = item.rev;
+        continue;
+      }
       if (meta?.kind === 'remove' && meta.ids) {
         const ranges = this.rowIndex.removeRanges(params, meta);
         if (!ranges.length) {
