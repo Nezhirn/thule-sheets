@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     live_flush_ms: int = 300
     # How long a client may wait before compacting applied operations into a snapshot.
     live_compact_ms: int = 3000
+    # How often an open live socket re-checks the user's access; per-message checks
+    # protect writes, this bounds how long a revoked reader still receives operations.
+    live_auth_recheck_s: int = 10
 
     # Built SPA served by the API (single-container deployment).
     static_dir: Path | None = None

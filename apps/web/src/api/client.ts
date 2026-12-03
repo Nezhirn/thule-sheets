@@ -296,8 +296,9 @@ export const api = {
   setLiveMode: (id: string, enabled: boolean) =>
     request<{ live_mode: boolean; op_rev: number }>('PATCH', `/workbooks/${id}/live`, { enabled }),
   /** Background compaction of a live session: snapshot + applied journal revision. */
-  saveLiveState: (id: string, baseOpRev: number, snapshot: unknown) =>
+  saveLiveState: (id: string, baseRev: number, baseOpRev: number, snapshot: unknown) =>
     request<{ rev: number; op_rev: number; saved_at: string }>('POST', `/workbooks/${id}/live-state`, {
+      base_rev: baseRev,
       base_op_rev: baseOpRev,
       snapshot,
     }),

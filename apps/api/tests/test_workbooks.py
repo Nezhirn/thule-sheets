@@ -221,6 +221,6 @@ async def test_live_mode_is_off_and_unavailable_in_tests(client: httpx.AsyncClie
     # Compaction is refused outside live mode as well.
     response = await client.post(
         f"/api/workbooks/{wb['id']}/live-state",
-        json={"base_op_rev": 0, "snapshot": wb["snapshot"]},
+        json={"base_rev": 0, "base_op_rev": 0, "snapshot": wb["snapshot"]},
     )
     assert response.status_code == 409

@@ -16,7 +16,7 @@ from sqlalchemy import delete, func, select
 from app.config import get_settings
 from app.db import SessionLocal
 from app.deps import CurrentUser, SessionDep, load_workbook, workbook_role
-from app.live import LiveUnavailable, broker, state_floor, validate_ops
+from app.live import LiveUnavailable, broker, needs_reload, state_floor, validate_ops
 from app.models import ROLE_RANK, Role, User, Workbook, WorkbookOp, WorkbookVersion
 
 router = APIRouter(prefix="/workbooks", tags=["live"])
@@ -29,6 +29,8 @@ class LiveToggle(BaseModel):
 
 
 class LiveStateIn(BaseModel):
+    # Snapshot revision the client's document is based on.
+    base_rev: int = Field(ge=0)
     # Highest operation revision the client applied before taking this snapshot.
     base_op_rev: int = Field(ge=0)
     snapshot: dict[str, Any]
@@ -78,11 +80,26 @@ async def compact_live_state(
     from app.routers.workbooks import _lock_workbook
 
     locked = await _lock_workbook(session, workbook_id)
+    if data.base_rev != locked.rev:
+        # Someone else saved or compacted the workbook since this client loaded it.
+        # Accepting its snapshot would silently roll their changes back.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "message": "The snapshot is out of date",
+                "rev": locked.rev,
+                "op_rev": locked.op_rev,
+            },
+        )
     if data.base_op_rev < locked.op_rev:
         # The client's copy misses operations that a previous snapshot already contains.
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            {"message": "The snapshot is behind the saved state", "op_rev": locked.op_rev},
+            {
+                "message": "The snapshot is behind the saved state",
+                "rev": locked.rev,
+                "op_rev": locked.op_rev,
+            },
         )
     now = datetime.now(UTC)
     locked.snapshot = data.snapshot
@@ -113,6 +130,11 @@ async def compact_live_state(
     await session.commit()
     with suppress(LiveUnavailable):
         await broker.ensure_floor(workbook_id, locked.op_rev)
+    # Every live client adopts the new snapshot revision; otherwise its next compaction
+    # would look stale although it already applied every operation of this snapshot.
+    await broker.broadcast(
+        workbook_id, {"type": "compacted", "rev": locked.rev, "op_rev": locked.op_rev}
+    )
     return {
         "rev": locked.rev,
         "op_rev": locked.op_rev,
@@ -140,6 +162,18 @@ class _Peer:
             await self.websocket.send_text(json.dumps(payload, ensure_ascii=False))
 
 
+async def _access(
+    workbook_id: uuid.UUID, user_id: uuid.UUID
+) -> tuple[Workbook | None, Role | None]:
+    """Current workbook and role of a user; used to revalidate an open socket."""
+    async with SessionLocal() as session:
+        workbook = await session.get(Workbook, workbook_id)
+        if workbook is None:
+            return None, None
+        role = await workbook_role(session, workbook, user_id)
+        return workbook, role
+
+
 @router.websocket("/{workbook_id}/live")
 async def live_socket(websocket: WebSocket, workbook_id: uuid.UUID) -> None:
     settings = get_settings()
@@ -162,6 +196,11 @@ async def live_socket(websocket: WebSocket, workbook_id: uuid.UUID) -> None:
         since = max(0, int(since_raw))
     except ValueError:
         since = 0
+    base_rev_raw = websocket.query_params.get("base_rev") or "0"
+    try:
+        base_rev = max(0, int(base_rev_raw))
+    except ValueError:
+        base_rev = 0
     client_id = websocket.query_params.get("client") or uuid.uuid4().hex
 
     async with SessionLocal() as session:
@@ -185,27 +224,60 @@ async def live_socket(websocket: WebSocket, workbook_id: uuid.UUID) -> None:
             .outerjoin(User, User.id == WorkbookOp.user_id)
             .where(WorkbookOp.workbook_id == workbook_id, WorkbookOp.rev > since)
             .order_by(WorkbookOp.rev)
-            .limit(5000)
+            .limit(5001)
         )
         pending = [
             {"rev": op.rev, "op": op.op, "user": name or ""} for op, name in rows
         ]
+        journal_truncated = len(pending) > 5000
+        if journal_truncated:
+            pending = pending[:5000]
         workbook_rev = workbook.rev
         op_rev = workbook.op_rev
         user_name = user.name
         # Viewers follow the session but must not publish operations.
         can_edit = ROLE_RANK[role] >= ROLE_RANK[Role.editor]
+        # Either the client's snapshot was replaced (rev changed) or operations it missed
+        # were already compacted (since < op_rev): it cannot catch up from the journal and
+        # must reload the snapshot instead of advancing its own revision.
+        reload_needed = journal_truncated or needs_reload(
+            base_rev, since, workbook_rev, op_rev
+        )
 
     peer = _Peer(websocket)
     peer.writer = asyncio.create_task(peer.run())
-    broker.join(workbook_id, client_id, {"name": user_name, "send": peer.send})
+    peer_info: dict[str, Any] = {
+        "name": user_name,
+        "send": peer.send,
+        "user_id": user_id,
+        "role": role,
+        "can_edit": can_edit,
+    }
+    broker.join(workbook_id, client_id, peer_info)
+
+    async def revalidate() -> None:
+        """Close a socket whose user lost access; bound the leak to the check interval."""
+        while True:
+            await asyncio.sleep(max(settings.live_auth_recheck_s, 2))
+            workbook_now, role_now = await _access(workbook_id, user_id)
+            if workbook_now is None or not workbook_now.live_mode or role_now is None:
+                peer_info["role"] = None
+                broker.leave(workbook_id, client_id)
+                peer.send({"type": "access-revoked", "message": "Доступ к книге отозван"})
+                with suppress(Exception):
+                    await websocket.close(code=4403, reason="access revoked")
+                return
+            peer_info["can_edit"] = ROLE_RANK[role_now] >= ROLE_RANK[Role.editor]
+
+    revalidate_task = asyncio.create_task(revalidate())
     try:
         peer.send(
             {
                 "type": "state",
                 "rev": workbook_rev,
-                "op_rev": max(op_rev, since),
-                "ops": pending,
+                "op_rev": op_rev,
+                "reload": reload_needed,
+                "ops": [] if reload_needed else pending,
                 "users": broker.peers(workbook_id),
                 "client_id": client_id,
             }
@@ -225,9 +297,19 @@ async def live_socket(websocket: WebSocket, workbook_id: uuid.UUID) -> None:
             if kind == "ping":
                 peer.send({"type": "pong", "at": message.get("at")})
             elif kind == "ops":
-                if not can_edit:
+                # Re-check on every batch: a cached role must not outlive a revocation.
+                workbook_now, role_now = await _access(workbook_id, user_id)
+                if workbook_now is None or not workbook_now.live_mode or role_now is None:
+                    peer_info["role"] = None
+                    peer.send({"type": "access-revoked", "message": "Доступ к книге отозван"})
+                    with suppress(Exception):
+                        await websocket.close(code=4403, reason="access revoked")
+                    break
+                if ROLE_RANK[role_now] < ROLE_RANK[Role.editor]:
+                    peer_info["can_edit"] = False
                     peer.send({"type": "error", "message": "Недостаточно прав для правки книги"})
                     continue
+                peer_info["can_edit"] = True
                 try:
                     ops = validate_ops(message.get("ops"))
                 except ValueError as exc:
@@ -257,9 +339,12 @@ async def live_socket(websocket: WebSocket, workbook_id: uuid.UUID) -> None:
             elif kind == "state-ack":
                 # The client compacted its snapshot through the REST endpoint.
                 pass
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
+        revalidate_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await revalidate_task
         broker.leave(workbook_id, client_id)
         if peer.writer is not None:
             peer.writer.cancel()

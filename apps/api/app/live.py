@@ -160,7 +160,7 @@ class LiveBroker:
     ) -> None:
         dead: list[str] = []
         for peer_id, peer in list(self.rooms.get(workbook_id, {}).items()):
-            if peer_id == exclude:
+            if peer_id == exclude or peer.get("role") is None:
                 continue
             try:
                 peer["send"](payload)
@@ -255,6 +255,15 @@ async def max_op_rev(session: Any, workbook_id: uuid.UUID) -> int:
 async def state_floor(session: Any, workbook: Workbook) -> int:
     """Highest operation revision this workbook knows about (snapshot or journal)."""
     return max(workbook.op_rev, await max_op_rev(session, workbook.id))
+
+
+def needs_reload(base_rev: int, since: int, workbook_rev: int, op_rev: int) -> bool:
+    """Whether a client must reload the snapshot instead of catching up from the journal.
+
+    True when the snapshot was replaced (its revision changed) or when operations the
+    client missed were already compacted, so the journal no longer contains them.
+    """
+    return base_rev != workbook_rev or since < op_rev
 
 
 def validate_ops(raw: Any) -> list[dict[str, Any]]:

@@ -79,6 +79,7 @@ export function WorkbookPage() {
   useEffect(() => setFavorite(null), [id]);
   const [rebuilding, setRebuilding] = useState(false);
   const liveRef = useRef<LiveSession | null>(null);
+  const reloadRef = useRef<() => void>(() => undefined);
   const [live, setLive] = useState<LiveStatus>({ state: 'off', users: [] });
   const compactTimer = useRef<number | undefined>(undefined);
   const scheduleRef = useRef<() => void>(() => undefined);
@@ -108,18 +109,23 @@ export function WorkbookPage() {
   // ------------------------------------------------------------ live collaboration
 
   const openLive = useCallback(
-    (api: FUniver, since: number) => {
+    (api: FUniver, since: number, snapshotRev: number) => {
       liveRef.current?.close();
       liveRef.current = new LiveSession({
         workbookId: id,
         api,
         since,
+        baseRev: snapshotRev,
         onStatus: setLive,
         onRemoteChange: () => {
           // Remote edits are part of the local document until the next compaction.
           changeSeq.current += 1;
           setDirty(true);
           scheduleRef.current();
+        },
+        onReload: () => reloadRef.current(),
+        onServerRev: (rev) => {
+          baseRev.current = rev;
         },
         onNotice: (message, kind) => toast(message, kind),
       });
@@ -143,7 +149,7 @@ export function WorkbookPage() {
     savingRef.current = true;
     setSaving(true);
     try {
-      const result = await api.saveLiveState(id, session.lastRev, workbook.save());
+      const result = await api.saveLiveState(id, baseRev.current, session.lastRev, workbook.save());
       baseRev.current = result.rev;
       setSaved({ at: result.saved_at, by: user?.name ?? null });
       setConflict(null);
@@ -151,7 +157,14 @@ export function WorkbookPage() {
       void queryClient.invalidateQueries({ queryKey: ['workbooks'] });
       return true;
     } catch (error) {
-      toast(`Не удалось сохранить live-правки: ${(error as Error).message}`, 'error');
+      if (error instanceof ApiError && error.status === 409) {
+        // The snapshot was replaced while this tab was away; reload it instead of
+        // retrying with a copy that no longer matches the server.
+        toast('Книгу обновили в другой вкладке — перечитываю сохранённую версию', 'error');
+        reloadRef.current?.();
+      } else {
+        toast(`Не удалось сохранить live-правки: ${(error as Error).message}`, 'error');
+      }
       return false;
     } finally {
       savingRef.current = false;
@@ -207,7 +220,7 @@ export function WorkbookPage() {
 
     // A workbook that opted into live mode reconnects automatically; the websocket
     // replays the operations newer than the saved snapshot.
-    if (data.live_mode) openLive(univerApi, data.op_rev ?? 0);
+    if (data.live_mode) openLive(univerApi, data.op_rev ?? 0, data.rev);
 
     apiRef.current = univerApi;
     setUniver(univerApi);
@@ -293,7 +306,7 @@ export function WorkbookPage() {
     }
     try {
       const result = await api.setLiveMode(id, true);
-      openLive(univer, result.op_rev);
+      openLive(univer, result.op_rev, baseRev.current);
     } catch (error) {
       toast((error as Error).message, 'error');
     }
@@ -303,6 +316,7 @@ export function WorkbookPage() {
   const reload = useCallback(async () => {
     if (!univer) return;
     setRebuilding(true);
+    closeLive();
     try {
       const fresh = await api.workbook(id);
       const current = univer.getActiveWorkbook();
@@ -315,12 +329,17 @@ export function WorkbookPage() {
       setConflict(null);
       setDirty(false);
       refreshUi(univer);
+      if (fresh.live_mode) openLive(univer, fresh.op_rev ?? 0, fresh.rev);
     } catch (error) {
       toast((error as Error).message, 'error');
     } finally {
       setRebuilding(false);
     }
-  }, [univer, id, refreshUi, toast]);
+  }, [univer, id, refreshUi, toast, closeLive, openLive]);
+
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
 
   const [inverted, toggleInverted] = useInversion(univer);
 

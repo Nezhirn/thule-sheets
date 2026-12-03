@@ -23,9 +23,15 @@ export interface LiveOptions {
   api: FUniver;
   /** Journal revision the loaded snapshot includes. */
   since: number;
+  /** Revision of the saved snapshot the document is based on. */
+  baseRev: number;
   onStatus: (status: LiveStatus) => void;
   /** Remote operations changed the document. */
   onRemoteChange: () => void;
+  /** The server has a newer snapshot than this client; it must be reloaded. */
+  onReload?: () => void;
+  /** Another client compacted the journal; adopt its snapshot revision. */
+  onServerRev?: (rev: number) => void;
   onNotice?: (message: string, kind?: 'error' | 'success') => void;
 }
 
@@ -54,10 +60,12 @@ export class LiveSession {
   private closed = false;
   private disposers: Array<() => void> = [];
   private readonly clientId = crypto.randomUUID();
+  private baseRev: number;
   lastRev: number;
 
   constructor(private readonly options: LiveOptions) {
     this.lastRev = options.since;
+    this.baseRev = options.baseRev;
     this.listen();
     this.connect();
   }
@@ -102,7 +110,7 @@ export class LiveSession {
     if (this.closed) return;
     const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
     const url = `${protocol}://${location.host}/api/workbooks/${encodeURIComponent(this.options.workbookId)}/live` +
-      `?since=${this.lastRev}&client=${this.clientId}`;
+      `?since=${this.lastRev}&base_rev=${this.baseRev}&client=${this.clientId}`;
     this.options.onStatus({ state: this.socket ? 'reconnecting' : 'connecting', users: [] });
     let socket: WebSocket;
     try {
@@ -157,9 +165,21 @@ export class LiveSession {
     switch (message.type) {
       case 'state': {
         const users = Array.isArray(message.users) ? (message.users as string[]) : [];
+        if (message.reload) {
+          // Operations this client missed were compacted into a newer snapshot; applying
+          // the journal alone would leave it behind and later overwrite that snapshot.
+          this.closed = true;
+          try {
+            this.socket?.close(1000, 'reload');
+          } catch {
+            // already closed
+          }
+          this.options.onStatus({ state: 'reconnecting', users, message: 'Перечитываю книгу' });
+          this.options.onReload?.();
+          return;
+        }
         this.options.onStatus({ state: 'on', users });
         this.applyOps(message.ops as Array<{ rev: number; op: Operation }> | undefined);
-        this.lastRev = Math.max(this.lastRev, Number(message.op_rev ?? 0));
         break;
       }
       case 'ops': {
@@ -177,6 +197,29 @@ export class LiveSession {
         this.options.onStatus({ state: 'on', users });
         break;
       }
+      case 'compacted': {
+        const rev = Number(message.rev ?? 0);
+        const opRev = Number(message.op_rev ?? 0);
+        if (rev > 0) {
+          this.baseRev = rev;
+          this.options.onServerRev?.(rev);
+        }
+        this.lastRev = Math.max(this.lastRev, opRev);
+        break;
+      }
+      case 'access-revoked':
+        this.closed = true;
+        this.options.onStatus({
+          state: 'off',
+          users: [],
+          message: 'Доступ к книге отозван',
+        });
+        try {
+          this.socket?.close(1000, 'access revoked');
+        } catch {
+          // already closed
+        }
+        break;
       case 'live-off':
         this.closed = true;
         this.options.onStatus({ state: 'off', users: [], message: 'Live-режим выключен' });
