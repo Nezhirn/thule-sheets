@@ -329,11 +329,43 @@ export class LiveSession {
         const { __live: _meta, ...rest } = params;
         clean = rest;
       }
+      if (meta?.kind === 'remove' && meta.ids) {
+        const ranges = this.rowIndex.removeRanges(params, meta);
+        if (!ranges.length) {
+          // The rows were already removed earlier in the server order.
+          this.lastRev = item.rev;
+          continue;
+        }
+        try {
+          for (const plan of ranges) {
+            const removeParams = { ...clean, range: plan.range };
+            const ok = await api.executeCommand(item.op.id, removeParams, {
+              fromCollab: true,
+            });
+            if (ok === false) throw new Error('операция не применена');
+            this.rowIndex.applyRemoveRange(
+              plan.unitId,
+              plan.sheetId,
+              plan.range.startRow,
+              plan.range.endRow,
+            );
+            applied = true;
+          }
+        } catch (error) {
+          this.options.onNotice?.(
+            `Не удалось применить удаление: ${(error as Error).message}`,
+            'error',
+          );
+          this.requestReload('Не удалось применить правку — перечитываю книгу', users);
+          return;
+        }
+        this.lastRev = item.rev;
+        continue;
+      }
       try {
         const ok = await api.executeCommand(item.op.id, clean, { fromCollab: true });
         if (ok === false) throw new Error('операция не применена');
         if (meta?.kind === 'insert') this.rowIndex.applyInsert(clean, meta);
-        if (meta?.kind === 'remove') this.rowIndex.applyRemove(clean);
         applied = true;
       } catch (error) {
         this.options.onNotice?.(

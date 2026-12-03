@@ -107,8 +107,40 @@ test('removing a row drops edits that target it', () => {
     range: { startRow: 0, endRow: 0 },
   });
   assert.ok(remove);
-  rows.applyRemove(remove);
+  const meta = remove.__live as LiveMeta;
+  for (const plan of rows.removeRanges(remove, meta)) {
+    rows.applyRemoveRange(plan.unitId, plan.sheetId, plan.range.startRow, plan.range.endRow);
+  }
   assert.equal(rows.rewriteCell(cell).skipped, true);
+});
+
+test('two tabs deleting the same row remove it only once', () => {
+  const first = new RowIndex(workbook(3));
+  const second = new RowIndex(workbook(3));
+  const initial = [0, 1, 2].map((index) => first.idAt('wb', 's', index));
+  const remove = first.annotateRemove({
+    unitId: 'wb',
+    subUnitId: 's',
+    range: { startRow: 0, endRow: 0 },
+  });
+  assert.ok(remove);
+  const meta = remove.__live as LiveMeta;
+
+  // Server order: first deletion, then the other tab's deletion of the same row.
+  for (const plan of first.removeRanges(remove, meta)) {
+    first.applyRemoveRange(plan.unitId, plan.sheetId, plan.range.startRow, plan.range.endRow);
+  }
+  assert.equal(first.removeRanges(remove, meta).length, 0);
+  const secondPlan = second.removeRanges(remove, meta);
+  assert.ok(secondPlan.length > 0);
+  for (const plan of secondPlan) {
+    second.applyRemoveRange(plan.unitId, plan.sheetId, plan.range.startRow, plan.range.endRow);
+  }
+  assert.equal(second.removeRanges(remove, meta).length, 0);
+  assert.equal(first.toJSON().sheets['wb/s'].length, 2);
+  assert.equal(second.toJSON().sheets['wb/s'].length, 2);
+  assert.equal(first.idAt('wb', 's', 0), initial[1]);
+  assert.equal(second.idAt('wb', 's', 0), initial[1]);
 });
 
 test('two inserts applied in server order keep the same row order', () => {

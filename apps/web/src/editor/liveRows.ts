@@ -177,15 +177,58 @@ export class RowIndex {
     const start = Number(params.range.startRow);
     const end = Number(params.range.endRow);
     if (!Number.isInteger(start) || !Number.isInteger(end) || end < start) return null;
-    return { ...params, __live: { kind: "remove" } satisfies LiveMeta };
+    const list = this.ids(String(params.unitId ?? ""), String(params.subUnitId ?? ""));
+    const ids = list.slice(start, end + 1);
+    return { ...params, __live: { kind: "remove", ids } satisfies LiveMeta };
   }
 
-  applyRemove(params: Record<string, unknown>): void {
-    if (!isRecord(params.range)) return;
-    const start = Number(params.range.startRow);
-    const end = Number(params.range.endRow);
-    if (!Number.isInteger(start) || !Number.isInteger(end) || end < start) return;
-    const list = this.ids(String(params.unitId ?? ""), String(params.subUnitId ?? ""));
-    list.splice(Math.max(0, start), Math.max(0, end - start + 1));
+  /**
+   * Rows to remove, resolved by id. Ids already gone are skipped, so a concurrent
+   * removal of the same row becomes a no-op instead of deleting the next row.
+   */
+  removeRanges(
+    params: Record<string, unknown>,
+    meta: LiveMeta,
+  ): Array<{ unitId: string; sheetId: string; range: Record<string, number> }> {
+    const unitId = String(params.unitId ?? "");
+    const sheetId = String(params.subUnitId ?? "");
+    const list = this.ids(unitId, sheetId);
+    const indexes = [
+      ...new Set(
+        (meta.ids ?? [])
+          .map((id) => list.indexOf(id))
+          .filter((index) => index >= 0),
+      ),
+    ].sort((a, b) => a - b);
+    if (!indexes.length) return [];
+    const original = isRecord(params.range) ? params.range : {};
+    const startColumn = Number(original.startColumn ?? 0);
+    const endColumn = Number(original.endColumn ?? 0);
+    const ranges: Array<{ unitId: string; sheetId: string; range: Record<string, number> }> = [];
+    let start = indexes[0];
+    let previous = indexes[0];
+    for (const index of indexes.slice(1)) {
+      if (index !== previous + 1) {
+        ranges.push({
+          unitId,
+          sheetId,
+          range: { startRow: start, endRow: previous, startColumn, endColumn },
+        });
+        start = index;
+      }
+      previous = index;
+    }
+    ranges.push({
+      unitId,
+      sheetId,
+      range: { startRow: start, endRow: previous, startColumn, endColumn },
+    });
+    // Remove from the bottom so earlier indexes stay valid between commands.
+    return ranges.sort((a, b) => b.range.startRow - a.range.startRow);
+  }
+
+  applyRemoveRange(unitId: string, sheetId: string, startRow: number, endRow: number): void {
+    const list = this.ids(unitId, sheetId);
+    list.splice(Math.max(0, startRow), Math.max(0, endRow - startRow + 1));
   }
 }
