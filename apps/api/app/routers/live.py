@@ -101,6 +101,21 @@ async def compact_live_state(
                 "op_rev": locked.op_rev,
             },
         )
+    head: int | None
+    try:
+        head = await broker.head_rev(workbook_id, locked.op_rev)
+    except LiveUnavailable:
+        head = None
+    if head is not None and data.base_op_rev > head:
+        # A snapshot cannot contain operations that were never assigned.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "message": "The snapshot is ahead of the journal",
+                "rev": locked.rev,
+                "op_rev": locked.op_rev,
+            },
+        )
     now = datetime.now(UTC)
     locked.snapshot = data.snapshot
     locked.op_rev = data.base_op_rev
