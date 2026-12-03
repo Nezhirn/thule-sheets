@@ -26,6 +26,17 @@ def test_validate_ops() -> None:
         validate_ops([{"params": {}}])
     with pytest.raises(ValueError):
         validate_ops([{"id": "x", "params": "not-an-object"}])
+    # Structural rows are allowed: the client defers them to the server order and
+    # carries stable row ids in params.__live.
+    structural = validate_ops(
+        [
+            {
+                "id": "sheet.mutation.insert-row",
+                "params": {"range": {"startRow": 0, "endRow": 0}, "__live": {"kind": "insert"}},
+            }
+        ]
+    )
+    assert structural[0]["id"] == "sheet.mutation.insert-row"
 
 
 async def test_journal_flushes_in_one_batch(client: httpx.AsyncClient) -> None:

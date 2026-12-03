@@ -27,24 +27,7 @@ export function isOwnOperation(
 ): boolean {
   return (opClientId ?? fallbackClientId) === ownClientId;
 }
-/** Mutations that assign cell content are idempotent: replaying an own operation at
- * its server position is safe and is required to follow the server's order. */
-const REPLAYED_OWN_MUTATIONS = new Set([
-  'sheet.mutation.set-range-values',
-  'sheet.mutation.set-range-formula',
-  'sheet.mutation.set-cell-value',
-  'sheet.mutation.set-cell-formula',
-]);
-
-export function shouldApplyServerOperation(
-  opId: string,
-  opClientId: string | undefined,
-  fallbackClientId: string | undefined,
-  ownClientId: string,
-): boolean {
-  if (!isOwnOperation(opClientId, fallbackClientId, ownClientId)) return true;
-  // Structural mutations (insert/delete row, resize) were already applied locally;
-  // replaying them would duplicate the effect. Cell-value writes are replayed so both
-  // tabs end up with the value of the operation that is last in the server order.
-  return REPLAYED_OWN_MUTATIONS.has(opId);
+/** Structural edits are deferred to the server order in live mode. */
+export function isStructuralMutation(opId: string): boolean {
+  return /\.mutation\.(insert|delete|remove|move)-(rows?|cols?|columns?|sheets?)$/.test(opId);
 }

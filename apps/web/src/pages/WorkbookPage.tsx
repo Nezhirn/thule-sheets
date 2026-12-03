@@ -28,6 +28,7 @@ import { useInversion } from '../editor/inversion';
 import { SheetTabs, type SheetInfo } from '../editor/SheetTabs';
 import { Toolbar } from '../editor/Toolbar';
 import { bootUniver, createWorkbook, type FUniver, type UniverHandle } from '../editor/univer';
+import { type SavedRowIds, snapshotWithRowIds } from '../editor/liveRows';
 import { useAuth } from '../lib/auth';
 import { downloadBlob } from '../lib/download';
 import { formatDateTime, formatWhen } from '../lib/format';
@@ -109,13 +110,14 @@ export function WorkbookPage() {
   // ------------------------------------------------------------ live collaboration
 
   const openLive = useCallback(
-    (api: FUniver, since: number, snapshotRev: number) => {
+    (api: FUniver, since: number, snapshotRev: number, snapshot?: Record<string, unknown>) => {
       liveRef.current?.close();
       liveRef.current = new LiveSession({
         workbookId: id,
         api,
         since,
         baseRev: snapshotRev,
+        rowIds: (snapshot?.__thuleRows as SavedRowIds | undefined) ?? null,
         onStatus: setLive,
         onRemoteChange: () => {
           // Remote edits are part of the local document until the next compaction.
@@ -149,7 +151,11 @@ export function WorkbookPage() {
     savingRef.current = true;
     setSaving(true);
     try {
-      const result = await api.saveLiveState(id, baseRev.current, session.lastRev, workbook.save());
+      const snapshot = snapshotWithRowIds(
+        workbook.save(),
+        session.rowIds,
+      );
+      const result = await api.saveLiveState(id, baseRev.current, session.lastRev, snapshot);
       baseRev.current = result.rev;
       setSaved({ at: result.saved_at, by: user?.name ?? null });
       setConflict(null);
@@ -220,7 +226,7 @@ export function WorkbookPage() {
 
     // A workbook that opted into live mode reconnects automatically; the websocket
     // replays the operations newer than the saved snapshot.
-    if (data.live_mode) openLive(univerApi, data.op_rev ?? 0, data.rev);
+    if (data.live_mode) openLive(univerApi, data.op_rev ?? 0, data.rev, data.snapshot);
 
     apiRef.current = univerApi;
     setUniver(univerApi);
@@ -260,7 +266,11 @@ export function WorkbookPage() {
       setSaving(true);
       const seq = changeSeq.current;
       try {
-        const result = await api.saveSnapshot(id, baseRev.current, workbook.save(), force);
+        const snapshot = snapshotWithRowIds(
+          workbook.save(),
+          liveRef.current?.rowIds ?? null,
+        );
+        const result = await api.saveSnapshot(id, baseRev.current, snapshot, force);
         baseRev.current = result.rev;
         setSaved({ at: result.saved_at, by: user?.name ?? null });
         setConflict(null);
@@ -329,7 +339,7 @@ export function WorkbookPage() {
       setConflict(null);
       setDirty(false);
       refreshUi(univer);
-      if (fresh.live_mode) openLive(univer, fresh.op_rev ?? 0, fresh.rev);
+      if (fresh.live_mode) openLive(univer, fresh.op_rev ?? 0, fresh.rev, fresh.snapshot);
     } catch (error) {
       toast((error as Error).message, 'error');
     } finally {

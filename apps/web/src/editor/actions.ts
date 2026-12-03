@@ -158,8 +158,8 @@ export const commands = {
   numberFormat: (api: FUniver, pattern: string) => activeRange(api)?.setNumberFormat(pattern),
   addDecimal: (api: FUniver) => run(api, 'sheet.command.numfmt.add.decimal.command'),
   subtractDecimal: (api: FUniver) => run(api, 'sheet.command.numfmt.subtract.decimal.command'),
-  insertRowBefore: (api: FUniver) => run(api, 'sheet.command.insert-row-before'),
-  insertRowAfter: (api: FUniver) => run(api, 'sheet.command.insert-row-after'),
+  insertRowBefore: (api: FUniver, count = 1) => run(api, 'sheet.command.insert-row-before', { value: count }),
+  insertRowAfter: (api: FUniver, count = 1) => run(api, 'sheet.command.insert-row-after', { value: count }),
   /** Append blank rows at the end of the sheet (an empty sheet starts with 1000). */
   addRows: (api: FUniver, count = 100) => {
     const sheet = api.getActiveWorkbook()?.getActiveSheet();
