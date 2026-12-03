@@ -9,16 +9,24 @@ Safety rules:
   which rejects multiple statements.
 """
 
-import json
-import math
-import uuid
-from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
-from decimal import Decimal
 from typing import Any, Literal
 
 import asyncpg
-from pydantic import BaseModel, Field
+
+from app.providers.base import (
+    CatalogError,
+    ChangeFailed,
+    Column,
+    EditConflict,
+    FilterIn,
+    RowChange,
+    RowDelete,
+    RowInsert,
+    SortIn,
+    TableInfo,
+    quote_ident,
+    to_json_value,
+)
 
 SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast")
 FilterOp = Literal[
@@ -36,72 +44,6 @@ FilterOp = Literal[
 ]
 COMPARISONS = {"eq": "=", "neq": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
 COUNT_TIMEOUT_MS = 3000
-
-
-class CatalogError(ValueError):
-    pass
-
-
-class EditConflict(Exception):
-    """A row to update no longer matches the values the client edited."""
-
-    def __init__(self, pk: dict[str, str | None]) -> None:
-        super().__init__("Row was changed or deleted by someone else")
-        self.pk = pk
-
-
-def quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
-# ------------------------------------------------------------------ metadata
-
-
-@dataclass
-class Column:
-    name: str
-    type: str
-    base_type: str
-    category: str
-    not_null: bool
-    has_default: bool
-    is_identity: bool
-    is_generated: bool
-    enum_values: list[str] | None
-    comment: str | None
-    references: dict[str, str] | None = None
-
-
-@dataclass
-class TableInfo:
-    schema: str
-    name: str
-    kind: str
-    oid: int
-    columns: list[Column]
-    primary_key: list[str]
-    can_update: bool
-    can_insert: bool
-    can_delete: bool
-    estimated_rows: int
-    columns_by_name: dict[str, Column] = field(init=False)
-
-    def __post_init__(self) -> None:
-        self.columns_by_name = {c.name: c for c in self.columns}
-
-    @property
-    def qualified(self) -> str:
-        return f"{quote_ident(self.schema)}.{quote_ident(self.name)}"
-
-    @property
-    def editable(self) -> bool:
-        return self.kind in ("table", "partitioned") and bool(self.primary_key)
-
-    def column(self, name: str) -> Column:
-        try:
-            return self.columns_by_name[name]
-        except KeyError:
-            raise CatalogError(f"Unknown column {name!r}") from None
 
 
 KIND_NAMES = {
@@ -241,17 +183,6 @@ async def table_info(conn: asyncpg.Connection, schema: str, table: str) -> Table
 # ------------------------------------------------------------------ reading
 
 
-class FilterIn(BaseModel):
-    column: str
-    op: FilterOp
-    value: str | None = None
-
-
-class SortIn(BaseModel):
-    column: str
-    desc: bool = False
-
-
 class _Params:
     def __init__(self) -> None:
         self.values: list[Any] = []
@@ -350,23 +281,6 @@ async def _count(
 
 
 # ------------------------------------------------------------------ editing
-
-
-class RowChange(BaseModel):
-    pk: dict[str, str | None]
-    values: dict[str, str | None] = Field(min_length=1)
-    # Values the client saw before editing (text form); used to detect lost updates.
-    expected: dict[str, str | None] | None = None
-
-
-class RowInsert(BaseModel):
-    values: dict[str, str | None]
-
-
-class RowDelete(BaseModel):
-    pk: dict[str, str | None]
-    # Row values the client saw (text form); the row is deleted only if they still match.
-    expected: dict[str, str | None] | None = None
 
 
 def _require_editable(info: TableInfo, action: Literal["update", "insert", "delete"]) -> None:
@@ -481,16 +395,6 @@ async def delete_checked(conn: asyncpg.Connection, info: TableInfo, row: RowDele
         raise EditConflict(row.pk)
 
 
-class ChangeFailed(Exception):
-    """A statement of a change batch failed; identifies which one for the client."""
-
-    def __init__(self, op: Literal["update", "insert", "delete"], index: int, cause: Exception):
-        super().__init__(str(cause))
-        self.op = op
-        self.index = index
-        self.cause = cause
-
-
 async def apply_changes(
     conn: asyncpg.Connection,
     info: TableInfo,
@@ -528,29 +432,6 @@ async def apply_changes(
 
 
 MAX_SAFE_INTEGER = 2**53 - 1
-
-
-def to_json_value(value: Any) -> Any:
-    """Convert database values to JSON values that keep numbers numeric where safe."""
-    if value is None or isinstance(value, bool | str):
-        return value
-    if isinstance(value, int):
-        return value if abs(value) <= MAX_SAFE_INTEGER else str(value)
-    if isinstance(value, float):
-        return value if math.isfinite(value) else str(value)
-    if isinstance(value, Decimal):
-        if value.is_finite() and len(value.as_tuple().digits) <= 15:
-            return float(value)
-        return str(value)
-    if isinstance(value, datetime | date | time):
-        return value.isoformat()
-    if isinstance(value, timedelta | uuid.UUID):
-        return str(value)
-    if isinstance(value, bytes | bytearray | memoryview):
-        return "\\x" + bytes(value).hex()
-    if isinstance(value, list | tuple | dict):
-        return json.dumps(value, default=str, ensure_ascii=False)
-    return str(value)
 
 
 async def run_query(conn: asyncpg.Connection, sql: str, row_limit: int) -> dict[str, Any]:

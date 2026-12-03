@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from app.config import get_settings, validate_production
 from app.db import engine
 from app.live import broker
-from app.pg.pools import pools
+from app.providers import manager
 from app.routers import auth, connections, files, install, live, workbooks, workspaces
 
 logging.basicConfig(level=logging.INFO)
@@ -22,7 +22,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await broker.start()
     yield
     await broker.stop()
-    await pools.close_all()
+    await manager.close_all()
     await engine.dispose()
 
 

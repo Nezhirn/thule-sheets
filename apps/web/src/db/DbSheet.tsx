@@ -406,7 +406,7 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
                 <FunctionSquare className="size-4" /> Вычисляемые столбцы…
               </span>
             </MenuItem>
-            <MenuItem disabled={!computed.length} onSelect={openView}>
+            <MenuItem disabled={!computed.length || !meta.view_creation} onSelect={openView}>
               Сохранить как представление…
             </MenuItem>
           </TopMenu>

@@ -6,9 +6,11 @@ from datetime import datetime
 from typing import Any, Literal
 
 import asyncpg
+import pymysql
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep, require_workspace_role
@@ -20,15 +22,24 @@ from app.models import (
     User,
     WorkspaceMember,
 )
-from app.pg import catalog
 from app.pg import views as view_sql
-from app.pg.pools import (
+from app.providers import available as available_providers
+from app.providers import config_from_model, manager, provider_class
+from app.providers.base import (
     SSL_MODES,
+    CatalogError,
+    ChangeFailed,
+    ComputedColumnIn,
+    ConnectionConfig,
     ConnectionConfigError,
-    ConnParams,
-    open_connection,
-    params_from_model,
-    pools,
+    EditConflict,
+    FilterIn,
+    ProviderError,
+    RowChange,
+    RowDelete,
+    RowInsert,
+    SortIn,
+    TableInfo,
 )
 from app.security import encrypt_secret
 
@@ -41,6 +52,8 @@ assert set(SslMode.__args__) == set(SSL_MODES)  # type: ignore[attr-defined]
 class ConnectionIn(BaseModel):
     workspace_id: uuid.UUID
     name: str = Field(min_length=1, max_length=120)
+    # Registered provider kind: postgres, mysql, mssql or a plugin.
+    kind: str = Field(default="postgres", max_length=40)
     host: str = Field(min_length=1, max_length=255)
     port: int = Field(default=5432, ge=1, le=65535)
     database: str = Field(min_length=1, max_length=120)
@@ -52,6 +65,7 @@ class ConnectionIn(BaseModel):
 
 class ConnectionPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
+    kind: str | None = Field(default=None, max_length=40)
     host: str | None = Field(default=None, min_length=1, max_length=255)
     port: int | None = Field(default=None, ge=1, le=65535)
     database: str | None = Field(default=None, min_length=1, max_length=120)
@@ -66,6 +80,7 @@ class ConnectionOut(BaseModel):
     id: uuid.UUID
     workspace_id: uuid.UUID
     name: str
+    kind: str
     host: str
     port: int
     database: str
@@ -84,12 +99,12 @@ class TestResult(BaseModel):
 class RowsQuery(BaseModel):
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=200, ge=1)
-    filters: list[catalog.FilterIn] = Field(default_factory=list, max_length=20)
-    sort: list[catalog.SortIn] = Field(default_factory=list, max_length=5)
+    filters: list[FilterIn] = Field(default_factory=list, max_length=20)
+    sort: list[SortIn] = Field(default_factory=list, max_length=5)
 
 
 class UpdateRowsIn(BaseModel):
-    changes: list[catalog.RowChange] = Field(min_length=1, max_length=500)
+    changes: list[RowChange] = Field(min_length=1, max_length=500)
 
 
 class DeleteRowsIn(BaseModel):
@@ -97,16 +112,9 @@ class DeleteRowsIn(BaseModel):
 
 
 class ApplyChangesIn(BaseModel):
-    updates: list[catalog.RowChange] = Field(default_factory=list, max_length=5000)
-    inserts: list[catalog.RowInsert] = Field(default_factory=list, max_length=5000)
-    deletes: list[catalog.RowDelete] = Field(default_factory=list, max_length=5000)
-
-
-class ComputedColumnIn(BaseModel):
-    name: str = Field(min_length=1, max_length=63)
-    # Spreadsheet formula over the first data row, e.g. =C1*D1 or =ROUND(C1*1.2, 2).
-    formula: str = Field(min_length=1, max_length=2000)
-    position: int = Field(default=0, ge=0, le=1000)
+    updates: list[RowChange] = Field(default_factory=list, max_length=5000)
+    inserts: list[RowInsert] = Field(default_factory=list, max_length=5000)
+    deletes: list[RowDelete] = Field(default_factory=list, max_length=5000)
 
 
 class ComputedColumnsIn(BaseModel):
@@ -130,6 +138,7 @@ def _out(conn: DbConnection) -> ConnectionOut:
         id=conn.id,
         workspace_id=conn.workspace_id,
         name=conn.name,
+        kind=conn.kind,
         host=conn.host,
         port=conn.port,
         database=conn.database,
@@ -141,13 +150,13 @@ def _out(conn: DbConnection) -> ConnectionOut:
 
 
 def _db_error(exc: Exception) -> HTTPException:
-    if isinstance(exc, catalog.ChangeFailed):
+    if isinstance(exc, ChangeFailed):
         inner = _db_error(exc.cause)
         detail = inner.detail if isinstance(inner.detail, dict) else {"message": inner.detail}
         return HTTPException(inner.status_code, {**detail, "op": exc.op, "index": exc.index})
-    if isinstance(exc, catalog.EditConflict):
+    if isinstance(exc, EditConflict):
         return HTTPException(status.HTTP_409_CONFLICT, {"message": str(exc), "pk": exc.pk})
-    if isinstance(exc, catalog.CatalogError | ConnectionConfigError):
+    if isinstance(exc, CatalogError | ConnectionConfigError | ProviderError):
         return HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
     if isinstance(exc, asyncpg.QueryCanceledError):
         return HTTPException(status.HTTP_408_REQUEST_TIMEOUT, "Query timed out")
@@ -156,6 +165,12 @@ def _db_error(exc: Exception) -> HTTPException:
     if isinstance(exc, asyncpg.PostgresError):
         detail = {"message": str(exc), "sqlstate": exc.sqlstate}
         return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail)
+    if isinstance(exc, pymysql.MySQLError):
+        code = exc.args[0] if exc.args else None
+        return HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {"message": str(exc), "sqlstate": str(code) if code is not None else None},
+        )
     if isinstance(exc, OSError | asyncpg.InterfaceError | TimeoutError):
         return HTTPException(status.HTTP_502_BAD_GATEWAY, f"Cannot connect: {exc}")
     raise exc
@@ -177,11 +192,11 @@ async def _get_connection(
 
 
 @asynccontextmanager
-async def _acquire(conn: DbConnection) -> AsyncIterator[asyncpg.Connection]:
+async def _acquire(conn: DbConnection) -> AsyncIterator[tuple[Any, Any]]:
     try:
-        pool = await pools.get(conn.id, params_from_model(conn))
-        async with pool.acquire() as connection:
-            yield connection
+        provider = await manager.get(conn.id, config_from_model(conn))
+        async with provider.acquire() as connection:
+            yield provider, connection
     except HTTPException:
         raise
     except Exception as exc:
@@ -206,6 +221,12 @@ async def _audit(
 # ------------------------------------------------------------------ CRUD
 
 
+@router.get("/providers")
+async def list_providers(user: CurrentUser) -> list[dict[str, Any]]:
+    """Database types a connection can use (built-in and plugin providers)."""
+    return available_providers()
+
+
 @router.get("")
 async def list_connections(
     user: CurrentUser, session: SessionDep, workspace_id: uuid.UUID | None = None
@@ -224,30 +245,32 @@ async def list_connections(
 @router.post("/test")
 async def test_connection(data: ConnectionIn, user: CurrentUser, session: SessionDep) -> TestResult:
     await require_workspace_role(session, data.workspace_id, user, Role.editor)
-    params = ConnParams(
-        host=data.host,
-        port=data.port,
-        database=data.database,
-        username=data.username,
-        password=data.password,
-        sslmode=data.sslmode,
-        read_only=data.read_only,
+    return await _test(
+        ConnectionConfig(
+            kind=data.kind,
+            host=data.host,
+            port=data.port,
+            database=data.database,
+            username=data.username,
+            password=data.password,
+            sslmode=data.sslmode,
+            read_only=data.read_only,
+        )
     )
-    return await _test(params)
 
 
-async def _test(params: ConnParams) -> TestResult:
+async def _test(config: ConnectionConfig) -> TestResult:
     try:
-        connection = await open_connection(params)
+        cls = provider_class(config.kind)
+        provider = cls(uuid.uuid4(), config)
+        version = await provider.test()
+        return TestResult(ok=True, server_version=version)
     except ConnectionConfigError as exc:
         return TestResult(ok=False, error=str(exc))
-    except (OSError, TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+    except ProviderError as exc:
+        return TestResult(ok=False, error=str(exc))
+    except Exception as exc:
         return TestResult(ok=False, error=str(exc) or exc.__class__.__name__)
-    try:
-        version = await connection.fetchval("SHOW server_version")
-    finally:
-        await connection.close()
-    return TestResult(ok=True, server_version=version)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -255,9 +278,14 @@ async def create_connection(
     data: ConnectionIn, user: CurrentUser, session: SessionDep
 ) -> ConnectionOut:
     await require_workspace_role(session, data.workspace_id, user, Role.owner)
+    try:
+        provider_class(data.kind)
+    except ProviderError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     conn = DbConnection(
         workspace_id=data.workspace_id,
         name=data.name.strip(),
+        kind=data.kind,
         host=data.host.strip(),
         port=data.port,
         database=data.database,
@@ -268,7 +296,14 @@ async def create_connection(
         created_by=user.id,
     )
     session.add(conn)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "A connection with this name already exists in the workspace",
+        ) from exc
     return _out(conn)
 
 
@@ -277,14 +312,19 @@ async def update_connection(
     connection_id: uuid.UUID, data: ConnectionPatch, user: CurrentUser, session: SessionDep
 ) -> ConnectionOut:
     conn = await _get_connection(session, connection_id, user, Role.owner)
-    for field in ("name", "host", "port", "database", "username", "sslmode", "read_only"):
+    if data.kind is not None:
+        try:
+            provider_class(data.kind)
+        except ProviderError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    for field in ("name", "kind", "host", "port", "database", "username", "sslmode", "read_only"):
         value = getattr(data, field)
         if value is not None:
             setattr(conn, field, value.strip() if isinstance(value, str) else value)
     if data.password is not None:
         conn.password_enc = encrypt_secret(data.password)
     await session.commit()
-    await pools.drop(conn.id)
+    await manager.drop(conn.id)
     return _out(conn)
 
 
@@ -295,7 +335,7 @@ async def delete_connection(
     conn = await _get_connection(session, connection_id, user, Role.owner)
     await session.delete(conn)
     await session.commit()
-    await pools.drop(connection_id)
+    await manager.drop(connection_id)
 
 
 @router.post("/{connection_id}/test")
@@ -303,7 +343,7 @@ async def test_saved_connection(
     connection_id: uuid.UUID, user: CurrentUser, session: SessionDep
 ) -> TestResult:
     conn = await _get_connection(session, connection_id, user, Role.viewer)
-    return await _test(params_from_model(conn))
+    return await _test(config_from_model(conn))
 
 
 # ------------------------------------------------------------------ browsing
@@ -314,8 +354,8 @@ async def get_schemas(
     connection_id: uuid.UUID, user: CurrentUser, session: SessionDep
 ) -> list[str]:
     conn = await _get_connection(session, connection_id, user, Role.viewer)
-    async with _acquire(conn) as db:
-        return await catalog.list_schemas(db)
+    async with _acquire(conn) as (provider, db):
+        return await provider.list_schemas(db)
 
 
 @router.get("/{connection_id}/schemas/{schema}/tables")
@@ -323,8 +363,8 @@ async def get_tables(
     connection_id: uuid.UUID, schema: str, user: CurrentUser, session: SessionDep
 ) -> list[dict[str, Any]]:
     conn = await _get_connection(session, connection_id, user, Role.viewer)
-    async with _acquire(conn) as db:
-        return await catalog.list_tables(db, schema)
+    async with _acquire(conn) as (provider, db):
+        return await provider.list_tables(db, schema)
 
 
 @router.get("/{connection_id}/schemas/{schema}/tables/{table}")
@@ -332,9 +372,9 @@ async def get_table(
     connection_id: uuid.UUID, schema: str, table: str, user: CurrentUser, session: SessionDep
 ) -> dict[str, Any]:
     conn = await _get_connection(session, connection_id, user, Role.viewer)
-    async with _acquire(conn) as db:
+    async with _acquire(conn) as (provider, db):
         try:
-            info = await catalog.table_info(db, schema, table)
+            info = await provider.table_info(db, schema, table)
         except Exception as exc:
             raise _db_error(exc) from exc
     editable = info.editable and not conn.read_only
@@ -350,10 +390,11 @@ async def get_table(
         "can_insert": editable and info.can_insert,
         "can_delete": editable and info.can_delete,
         "read_only_reason": _read_only_reason(conn, info),
+        "view_creation": provider.supports_view_creation,
     }
 
 
-def _read_only_reason(conn: DbConnection, info: catalog.TableInfo) -> str | None:
+def _read_only_reason(conn: DbConnection, info: TableInfo) -> str | None:
     if conn.read_only:
         return "connection"
     if info.kind not in ("table", "partitioned"):
@@ -374,10 +415,10 @@ async def get_rows(
 ) -> dict[str, Any]:
     conn = await _get_connection(session, connection_id, user, Role.viewer)
     limit = min(query.limit, get_settings().db_page_size_max)
-    async with _acquire(conn) as db:
+    async with _acquire(conn) as (provider, db):
         try:
-            info = await catalog.table_info(db, schema, table)
-            return await catalog.fetch_rows(
+            info = await provider.table_info(db, schema, table)
+            return await provider.fetch_rows(
                 db, info, offset=query.offset, limit=limit, filters=query.filters, sort=query.sort
             )
         except Exception as exc:
@@ -404,10 +445,11 @@ async def update_rows(
     session: SessionDep,
 ) -> dict[str, Any]:
     conn = await _writable(session, connection_id, user)
-    async with _acquire(conn) as db:
+    async with _acquire(conn) as (provider, db):
         try:
-            info = await catalog.table_info(db, schema, table)
-            rows = await catalog.update_rows(db, info, data.changes)
+            info = await provider.table_info(db, schema, table)
+            result = await provider.apply_changes(db, info, data.changes, [], [])
+            rows = result["updated"]
         except Exception as exc:
             raise _db_error(exc) from exc
     await _audit(
@@ -431,15 +473,16 @@ async def insert_row(
     connection_id: uuid.UUID,
     schema: str,
     table: str,
-    data: catalog.RowInsert,
+    data: RowInsert,
     user: CurrentUser,
     session: SessionDep,
 ) -> dict[str, Any]:
     conn = await _writable(session, connection_id, user)
-    async with _acquire(conn) as db:
+    async with _acquire(conn) as (provider, db):
         try:
-            info = await catalog.table_info(db, schema, table)
-            row = await catalog.insert_row(db, info, data)
+            info = await provider.table_info(db, schema, table)
+            result = await provider.apply_changes(db, info, [], [data], [])
+            row = result["inserted"][0] if result["inserted"] else None
         except Exception as exc:
             raise _db_error(exc) from exc
     await _audit(
@@ -465,10 +508,12 @@ async def apply_changes(
     if not (data.updates or data.inserts or data.deletes):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No changes")
     conn = await _writable(session, connection_id, user)
-    async with _acquire(conn) as db:
+    async with _acquire(conn) as (provider, db):
         try:
-            info = await catalog.table_info(db, schema, table)
-            result = await catalog.apply_changes(db, info, data.updates, data.inserts, data.deletes)
+            info = await provider.table_info(db, schema, table)
+            result = await provider.apply_changes(
+                db, info, data.updates, data.inserts, data.deletes
+            )
         except Exception as exc:
             raise _db_error(exc) from exc
     await _audit(
@@ -500,10 +545,13 @@ async def delete_rows(
     session: SessionDep,
 ) -> dict[str, Any]:
     conn = await _writable(session, connection_id, user)
-    async with _acquire(conn) as db:
+    async with _acquire(conn) as (provider, db):
         try:
-            info = await catalog.table_info(db, schema, table)
-            deleted = await catalog.delete_rows(db, info, data.keys)
+            info = await provider.table_info(db, schema, table)
+            result = await provider.apply_changes(
+                db, info, [], [], [RowDelete(pk=key) for key in data.keys]
+            )
+            deleted = result["deleted"]
         except Exception as exc:
             raise _db_error(exc) from exc
     await _audit(
@@ -567,9 +615,9 @@ async def save_computed_columns(
         seen.add(column.name)
 
     # Validate the formulas against the real table before storing them.
-    async with _acquire(conn) as db:
+    async with _acquire(conn) as (provider, db):
         try:
-            info = await catalog.table_info(db, schema, table)
+            info = await provider.table_info(db, schema, table)
         except Exception as exc:
             raise _db_error(exc) from exc
         for column in data.columns:
@@ -626,29 +674,15 @@ async def create_computed_view(
 ) -> dict[str, Any]:
     """Save computed columns of a table sheet as a database view."""
     conn = await _writable(session, connection_id, user)
-    async with _acquire(conn) as db:
+    async with _acquire(conn) as (provider, db):
+        if not provider.supports_view_creation:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "This database does not support creating views from the editor",
+            )
         try:
-            info = await catalog.table_info(db, schema, table)
-            expressions = [
-                (column.name, view_sql.translate(column.formula, info.columns))
-                for column in data.columns
-            ]
-            version = int(await db.fetchval("SHOW server_version_num"))
-            row_level_security = bool(
-                await db.fetchval(
-                    "SELECT relrowsecurity OR relforcerowsecurity "
-                    "FROM pg_class WHERE oid = $1",
-                    info.oid,
-                )
-            )
-            sql = view_sql.create_view_sql(
-                info,
-                data.name,
-                expressions,
-                data.replace,
-                security_invoker=view_sql.view_security(version, row_level_security),
-            )
-            await db.execute(sql)
+            info = await provider.table_info(db, schema, table)
+            await provider.create_view(db, info, data.name, data.columns, data.replace)
         except view_sql.FormulaError as exc:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
         except Exception as exc:
@@ -686,9 +720,9 @@ async def run_query(
     conn = await _get_connection(session, connection_id, user, Role.viewer)
     max_rows = get_settings().db_query_row_limit
     row_limit = min(data.limit or limit or max_rows, max_rows)
-    async with _acquire(conn) as db:
+    async with _acquire(conn) as (provider, db):
         try:
-            result = await catalog.run_query(db, data.sql, row_limit)
+            result = await provider.run_query(db, data.sql, row_limit)
         except Exception as exc:
             raise _db_error(exc) from exc
     await _audit(
