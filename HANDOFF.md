@@ -58,7 +58,7 @@
 | Полный тулбар и меню редактора в таблицах PostgreSQL (форматирование локально, структура таблицы по-прежнему защищена) | готово | браузер |
 | Dockerfile, `.dockerignore`, `.env.example` | написаны | **сборка образа не проверялась** |
 
-Бэкенд: 73 теста (40 в полном прогоне до доработок; 33 новых проверены отдельно; полный прогон — 72/73, MySQL-тест перезапущен после падения туннеля), `ruff` и `mypy` без замечаний. Фронтенд: 20 Node-тестов, `tsc --noEmit` без ошибок, `vite build` проходит.
+Бэкенд: 75 тестов (40 в полном прогоне до доработок; 35 новых проверены отдельно), `ruff` и `mypy` без замечаний. Фронтенд: 20 Node-тестов, `tsc --noEmit` без ошибок, `vite build` проходит.
 
 ---
 
@@ -68,7 +68,7 @@
 thule-sheets/
 ├── thule-sheets-plan.md        спецификация (владелец продукта)
 ├── HANDOFF.md                  этот файл
-├── docker-compose.yml          postgres:17 (127.0.0.1:55432), app (profile "app")
+├── docker-compose.yml          postgres:17 (127.0.0.1:55432), app
 ├── Dockerfile                  node build → python:3.13-slim, SPA раздаётся из FastAPI
 ├── .env.example
 ├── apps/api/                   FastAPI
@@ -100,6 +100,7 @@ thule-sheets/
 ```bash
 cd ~/OpenCode_Dir/thule-sheets
 # отдельное имя проекта: стек в dockge тоже называется thule-sheets
+cp .env.example .env   # нужен compose даже для запуска только PostgreSQL
 docker compose -p thule-sheets-dev up -d postgres
 
 # бэкенд
@@ -116,7 +117,7 @@ cd apps/api && .venv/bin/pytest -q && .venv/bin/ruff check app tests && .venv/bi
 cd apps/web && npx tsc --noEmit && npx vite build
 ```
 
-Метаданные приложения подключаются через `THULE_DB_HOST`, `THULE_DB_PORT`, `THULE_DB_NAME`, `THULE_DB_USER`, `THULE_DB_PASSWORD`: DSN собирается в контейнере, `THULE_DATABASE_URL` больше нет. В `docker-compose.yml` порт приложения задаётся только там (`127.0.0.1:8010:8000`), без `APP_BIND`/`APP_PORT`; полный стек поднимается профилем `app`.
+Метаданные приложения подключаются через `THULE_DB_HOST`, `THULE_DB_PORT`, `THULE_DB_NAME`, `THULE_DB_USER`, `THULE_DB_PASSWORD`: DSN собирается в контейнере, `THULE_DATABASE_URL` больше нет. Старый `THULE_DATABASE_URL` вызывает явную ошибку конфигурации, чтобы обновление не сменило базу молча. В `docker-compose.yml` порт приложения задаётся только там (`127.0.0.1:8010:8000`), без `APP_BIND`/`APP_PORT`; `docker compose up -d --build` поднимает PostgreSQL, Redis и приложение.
 
 Тесты используют отдельную базу `thule_sheets_test` в том же контейнере (создана). Для тестового стенда на почтовом сервере: `THULE_TEST_DATABASE_URL=postgresql+asyncpg://thule:<пароль>@127.0.0.1:55432/thule_sheets_test` (туннель — в README). Для ручной проверки PostgreSQL-интеграции есть демо-база `demo_shop` (customers, products, orders с enum, view sales_by_product): host 127.0.0.1, port 55432, user/password `thule`/`thule`.
 
@@ -167,7 +168,7 @@ cd apps/web && npx tsc --noEmit && npx vite build
 
 0. **Проверить live-режим на нескольких воркерах uvicorn** (Redis pub/sub уже есть, присутствие считается в пределах воркера) и добавить e2e-тест на реконнект.
 
-1. **Проверить сборку Docker-образа** (`docker build -t thule-sheets:dev .`) и запуск `docker compose --profile app up` с заполненным `.env`. Убедиться, что SPA раздаётся из FastAPI и миграции применяются при старте.
+1. **Проверить сборку Docker-образа** (`docker build -t thule-sheets:dev .`) и запуск `docker compose up -d --build` с заполненным `.env`. Убедиться, что SPA раздаётся из FastAPI и миграции применяются при старте.
 2. **Обновить `thule-sheets-plan.md`:** убрать упоминания KPI-панели и дашборда (раздел 4.1 «Панель KPI», этап 6 «Дашборд и графики», строку про графики в чек-листе), отразить замену Glide → AG Grid. Раздел 4.6 не трогать.
 3. **README.md** в корне: назначение, запуск для разработки, переменные окружения, деплой.
 4. **Ручная проверка в браузере** сценариев, которые ещё не прогонялись: диалоги «Поделиться» и «История версий» (создание версии с несохранёнными правками, восстановление), фильтр и вставка строки в AG Grid, режим только для чтения у пользователя-читателя. Импорт и экспорт XLSX/CSV, сохранение, конфликт сохранения, защита от ухода со страницы, пакетное сохранение правок в таблице БД и конфликт строки проверены.
