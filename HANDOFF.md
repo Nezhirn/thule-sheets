@@ -92,6 +92,8 @@ docker compose -p thule-sheets-dev up -d postgres
 # бэкенд
 cd apps/api
 python3.12 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # venv уже создан
+# API читает THULE_DB_*; пароль должен совпадать с POSTGRES_PASSWORD из .env.
+export THULE_DB_PASSWORD=change-me   # замените, если меняли POSTGRES_PASSWORD
 .venv/bin/alembic upgrade head
 THULE_ALLOW_PRIVATE_DB_HOSTS=true .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8010
 
