@@ -33,10 +33,10 @@
 
 ```bash
 cp .env.example .env    # заполните секреты и пароль PostgreSQL
-docker compose --profile app up -d --build
+docker compose up -d --build
 ```
 
-Приложение откроется на [http://127.0.0.1:8010](http://127.0.0.1:8010). Для локального запуска без HTTPS укажите в `.env` `THULE_ENVIRONMENT=dev` и `THULE_COOKIE_SECURE=false`.
+Порт публикуется только в `docker-compose.yml` (`127.0.0.1:8010:8000`); `APP_BIND`/`APP_PORT` из окружения больше не читаются. В образе приложение слушает 8000. DSN собирается внутри контейнера из `THULE_DB_HOST/PORT/NAME/USER/PASSWORD`, отдельной `THULE_DATABASE_URL` нет. Приложение откроется на [http://127.0.0.1:8010](http://127.0.0.1:8010). Для локального запуска без HTTPS укажите в `.env` `THULE_ENVIRONMENT=dev` и `THULE_COOKIE_SECURE=false`.
 
 Интерактивная документация API — по адресу `/api/docs`.
 

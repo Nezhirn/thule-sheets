@@ -54,7 +54,7 @@
 thule-sheets/
 ├── thule-sheets-plan.md        спецификация (владелец продукта)
 ├── HANDOFF.md                  этот файл
-├── docker-compose.yml          postgres:17 (127.0.0.1:55432), app (profile "app")
+├── docker-compose.yml          postgres:17 (127.0.0.1:55432), app
 ├── Dockerfile                  node build → python:3.13-slim, SPA раздаётся из FastAPI
 ├── .env.example
 ├── apps/api/                   FastAPI
@@ -86,11 +86,14 @@ thule-sheets/
 ```bash
 cd ~/OpenCode_Dir/thule-sheets
 # отдельное имя проекта: стек в dockge тоже называется thule-sheets
+cp .env.example .env   # нужен compose даже для запуска только PostgreSQL
 docker compose -p thule-sheets-dev up -d postgres
 
 # бэкенд
 cd apps/api
 python3.12 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # venv уже создан
+# API читает THULE_DB_*; пароль должен совпадать с POSTGRES_PASSWORD из .env.
+export THULE_DB_PASSWORD=change-me   # замените, если меняли POSTGRES_PASSWORD
 .venv/bin/alembic upgrade head
 THULE_ALLOW_PRIVATE_DB_HOSTS=true .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8010
 
@@ -101,6 +104,8 @@ cd apps/web && npm install && npx vite          # http://127.0.0.1:5180
 cd apps/api && .venv/bin/pytest -q && .venv/bin/ruff check app tests && .venv/bin/mypy app --ignore-missing-imports
 cd apps/web && npx tsc --noEmit && npx vite build
 ```
+
+Метаданные подключаются через `THULE_DB_HOST`, `THULE_DB_PORT`, `THULE_DB_NAME`, `THULE_DB_USER`, `THULE_DB_PASSWORD`: DSN собирается в контейнере. Старый `THULE_DATABASE_URL` намеренно вызывает ошибку конфигурации, чтобы обновление не сменило базу молча. Порт приложения задаётся только в `docker-compose.yml` (`127.0.0.1:8010:8000`); `APP_BIND`/`APP_PORT` из окружения не читаются. `docker compose up -d --build` поднимает PostgreSQL и приложение.
 
 Тесты используют отдельную базу `thule_sheets_test` в том же контейнере (создана). Для ручной проверки PostgreSQL-интеграции есть демо-база `demo_shop` (customers, products, orders с enum, view sales_by_product): host 127.0.0.1, port 55432, user/password `thule`/`thule`.
 
@@ -149,7 +154,7 @@ cd apps/web && npx tsc --noEmit && npx vite build
 
 ### P0 — довести до рабочего релиза
 
-1. **Проверить сборку Docker-образа** (`docker build -t thule-sheets:dev .`) и запуск `docker compose --profile app up` с заполненным `.env`. Убедиться, что SPA раздаётся из FastAPI и миграции применяются при старте.
+1. **Проверить сборку Docker-образа** (`docker build -t thule-sheets:dev .`) и запуск `docker compose up -d --build` с заполненным `.env`. Убедиться, что SPA раздаётся из FastAPI и миграции применяются при старте.
 2. **Обновить `thule-sheets-plan.md`:** убрать упоминания KPI-панели и дашборда (раздел 4.1 «Панель KPI», этап 6 «Дашборд и графики», строку про графики в чек-листе), отразить замену Glide → AG Grid. Раздел 4.6 не трогать.
 3. **README.md** в корне: назначение, запуск для разработки, переменные окружения, деплой.
 4. **Ручная проверка в браузере** сценариев, которые ещё не прогонялись: диалоги «Поделиться» и «История версий» (создание версии с несохранёнными правками, восстановление), фильтр и вставка строки в AG Grid, режим только для чтения у пользователя-читателя. Импорт и экспорт XLSX/CSV, сохранение, конфликт сохранения, защита от ухода со страницы, пакетное сохранение правок в таблице БД и конфликт строки проверены.

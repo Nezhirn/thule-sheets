@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import urllib.parse
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -8,7 +9,12 @@ TEST_DB = os.environ.get(
     "THULE_TEST_DATABASE_URL",
     "postgresql+asyncpg://thule:thule@127.0.0.1:55432/thule_sheets_test",
 )
-os.environ["THULE_DATABASE_URL"] = TEST_DB
+_TEST_URL = urllib.parse.urlsplit(TEST_DB)
+os.environ["THULE_DB_HOST"] = _TEST_URL.hostname or "127.0.0.1"
+os.environ["THULE_DB_PORT"] = str(_TEST_URL.port or 5432)
+os.environ["THULE_DB_NAME"] = (_TEST_URL.path or "/thule_sheets_test").lstrip("/")
+os.environ["THULE_DB_USER"] = urllib.parse.unquote(_TEST_URL.username or "thule")
+os.environ["THULE_DB_PASSWORD"] = urllib.parse.unquote(_TEST_URL.password or "")
 os.environ["THULE_DB_POOL"] = "false"
 os.environ["THULE_ALLOW_PRIVATE_DB_HOSTS"] = "true"
 
