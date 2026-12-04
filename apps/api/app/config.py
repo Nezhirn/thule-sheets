@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     db_name: str = "thule_sheets"
     db_user: str = "thule"
     db_password: str = "thule"
+    # Removed in favour of THULE_DB_*; kept only to fail loudly instead of silently
+    # connecting to the default database after an upgrade.
+    legacy_database_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("THULE_DATABASE_URL", "THULE_LEGACY_DATABASE_URL"),
+        exclude=True,
+    )
     # Disable pooling when the event loop changes between uses (tests).
     db_pool: bool = True
 
@@ -37,6 +44,15 @@ class Settings(BaseSettings):
     db_statement_timeout_ms: int = 15_000
     db_query_row_limit: int = 10_000
     db_page_size_max: int = 1_000
+
+    @model_validator(mode="after")
+    def _reject_legacy_database_url(self) -> "Settings":
+        if self.legacy_database_url:
+            raise ValueError(
+                "THULE_DATABASE_URL is no longer supported. Set THULE_DB_HOST, "
+                "THULE_DB_PORT, THULE_DB_NAME, THULE_DB_USER and THULE_DB_PASSWORD."
+            )
+        return self
 
     @property
     def database_url(self) -> URL:
