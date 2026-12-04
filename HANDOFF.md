@@ -86,6 +86,7 @@ thule-sheets/
 ```bash
 cd ~/OpenCode_Dir/thule-sheets
 # отдельное имя проекта: стек в dockge тоже называется thule-sheets
+cp .env.example .env   # нужен compose даже для запуска только PostgreSQL
 docker compose -p thule-sheets-dev up -d postgres
 
 # бэкенд

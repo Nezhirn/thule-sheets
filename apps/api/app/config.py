@@ -8,7 +8,13 @@ from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="THULE_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="THULE_",
+        env_file=".env",
+        extra="ignore",
+        # ValidationError must not echo the legacy DSN (it may contain a password).
+        hide_input_in_errors=True,
+    )
 
     environment: Literal["dev", "prod"] = "dev"
 
