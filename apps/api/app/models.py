@@ -187,6 +187,8 @@ class DbConnection(Base):
         ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
     )
     name: Mapped[str] = mapped_column(String(120))
+    # Registered provider kind: postgres, mysql, mssql or a plugin.
+    kind: Mapped[str] = mapped_column(String(20), default="postgres", server_default="postgres")
     host: Mapped[str] = mapped_column(String(255))
     port: Mapped[int] = mapped_column(Integer, default=5432)
     database: Mapped[str] = mapped_column(String(120))

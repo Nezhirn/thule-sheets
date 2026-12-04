@@ -18,10 +18,12 @@ export function ConnectionDialog({
 }) {
   const toast = useToast();
   const workspaces = useQuery({ queryKey: ['workspaces'], queryFn: api.workspaces });
+  const providers = useQuery({ queryKey: ['providers'], queryFn: api.providers });
   const owned = workspaces.data?.filter((w) => w.role === 'owner') ?? [];
   const [form, setForm] = useState<DbConnectionInput>(() => ({
     workspace_id: existing?.workspace_id ?? '',
     name: existing?.name ?? '',
+    kind: existing?.kind ?? 'postgres',
     host: existing?.host ?? '127.0.0.1',
     port: existing?.port ?? 5432,
     database: existing?.database ?? '',
@@ -37,7 +39,9 @@ export function ConnectionDialog({
     setForm({ ...form, ...patch });
     setTest(null);
   };
-  const valid = form.name.trim() && form.host.trim() && form.database.trim() && form.username.trim() && workspaceId;
+  const valid =
+    !providers.isLoading &&
+    Boolean(form.name.trim() && form.host.trim() && form.database.trim() && form.username.trim() && workspaceId);
 
   async function runTest() {
     setBusy('test');
@@ -47,7 +51,12 @@ export function ConnectionDialog({
         existing && !form.password
           ? await api.testSavedConnection(existing.id)
           : await api.testConnection({ ...form, workspace_id: workspaceId });
-      setTest({ ok: result.ok, text: result.ok ? `PostgreSQL ${result.server_version}` : (result.error ?? 'Ошибка') });
+      setTest({
+        ok: result.ok,
+        text: result.ok
+          ? `${providers.data?.find((p) => p.kind === form.kind)?.label ?? form.kind} ${result.server_version}`
+          : (result.error ?? 'Ошибка'),
+      });
     } catch (error) {
       setTest({ ok: false, text: (error as Error).message });
     } finally {
@@ -61,6 +70,7 @@ export function ConnectionDialog({
       const saved = existing
         ? await api.updateConnection(existing.id, {
             name: form.name,
+            kind: form.kind,
             host: form.host,
             port: form.port,
             database: form.database,
@@ -107,6 +117,29 @@ export function ConnectionDialog({
             <Input autoFocus value={form.name} onChange={(e) => set({ name: e.target.value })} placeholder="Продакшн CRM" />
           </Field>
         </div>
+        <div className="col-span-4">
+          <Field label="Тип базы">
+            <Select
+              value={form.kind}
+              disabled={providers.isLoading}
+              onChange={(e) => {
+                const provider = providers.data?.find((p) => p.kind === e.target.value);
+                set({ kind: e.target.value, port: provider?.default_port ?? form.port });
+              }}
+              className="w-full"
+            >
+              {providers.isLoading ? (
+                <option value={form.kind}>Загрузка…</option>
+              ) : (
+                (providers.data ?? []).map((p) => (
+                  <option key={p.kind} value={p.kind}>
+                    {p.label}
+                  </option>
+                ))
+              )}
+            </Select>
+          </Field>
+        </div>
         {!existing && (
           <div className="col-span-6">
             <Field label="Рабочее пространство">
@@ -127,7 +160,7 @@ export function ConnectionDialog({
         </div>
         <div className="col-span-2">
           <Field label="Порт">
-            <Input type="number" min={1} max={65535} value={form.port} onChange={(e) => set({ port: Number(e.target.value) || 5432 })} />
+            <Input type="number" min={1} max={65535} value={form.port} onChange={(e) => set({ port: Number(e.target.value) || form.port })} />
           </Field>
         </div>
         <div className="col-span-6">

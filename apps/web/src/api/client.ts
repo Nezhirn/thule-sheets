@@ -82,6 +82,7 @@ export interface DbConnection {
   id: string;
   workspace_id: string;
   name: string;
+  kind: string;
   host: string;
   port: number;
   database: string;
@@ -94,6 +95,7 @@ export interface DbConnection {
 export interface DbConnectionInput {
   workspace_id: string;
   name: string;
+  kind: string;
   host: string;
   port: number;
   database: string;
@@ -136,6 +138,16 @@ export interface DbTableInfo {
   can_insert: boolean;
   can_delete: boolean;
   read_only_reason: 'connection' | 'not_a_table' | 'no_primary_key' | null;
+  view_creation: boolean;
+}
+
+export interface DbProvider {
+  kind: string;
+  label: string;
+  default_port: number;
+  supports_schemas: boolean;
+  supports_view_creation: boolean;
+  builtin: boolean;
 }
 
 export type FilterOp =
@@ -349,6 +361,7 @@ export const api = {
     request<{ ok: boolean; server_version?: string; error?: string }>('POST', '/connections/test', data),
   testSavedConnection: (id: string) =>
     request<{ ok: boolean; server_version?: string; error?: string }>('POST', `/connections/${id}/test`),
+  providers: () => request<DbProvider[]>('GET', '/connections/providers'),
   createConnection: (data: DbConnectionInput) => request<DbConnection>('POST', '/connections', data),
   updateConnection: (id: string, data: Partial<Omit<DbConnectionInput, 'password'>> & { password?: string | null }) =>
     request<DbConnection>('PATCH', `/connections/${id}`, data),

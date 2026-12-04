@@ -2,16 +2,36 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="THULE_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="THULE_",
+        env_file=".env",
+        extra="ignore",
+        # ValidationError must not echo the legacy DSN (it may contain a password).
+        hide_input_in_errors=True,
+    )
 
     environment: Literal["dev", "prod"] = "dev"
 
-    database_url: str = "postgresql+asyncpg://thule:thule@127.0.0.1:55432/thule_sheets"
+    # Control-plane PostgreSQL. The URL is assembled in the container from these
+    # values instead of storing a DSN in the environment.
+    db_host: str = "127.0.0.1"
+    db_port: int = 55432
+    db_name: str = "thule_sheets"
+    db_user: str = "thule"
+    db_password: str = "thule"
+    # Removed in favour of THULE_DB_*; kept only to fail loudly instead of silently
+    # connecting to the default database after an upgrade.
+    legacy_database_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("THULE_DATABASE_URL", "THULE_LEGACY_DATABASE_URL"),
+        exclude=True,
+    )
     # Disable pooling when the event loop changes between uses (tests).
     db_pool: bool = True
 
@@ -47,6 +67,31 @@ class Settings(BaseSettings):
     # How often an open live socket re-checks the user's access; per-message checks
     # protect writes, this bounds how long a revoked reader still receives operations.
     live_auth_recheck_s: int = 10
+
+    # Modules loaded in addition to the built-ins (module:Class, comma separated) and
+    # built-in modules switched off by id. Plugins can replace a built-in with the same id.
+    extra_modules: str = ""
+    disabled_modules: str = ""
+
+    @model_validator(mode="after")
+    def _reject_legacy_database_url(self) -> "Settings":
+        if self.legacy_database_url:
+            raise ValueError(
+                "THULE_DATABASE_URL is no longer supported. Set THULE_DB_HOST, "
+                "THULE_DB_PORT, THULE_DB_NAME, THULE_DB_USER and THULE_DB_PASSWORD."
+            )
+        return self
+
+    @property
+    def database_url(self) -> URL:
+        return URL.create(
+            "postgresql+asyncpg",
+            username=self.db_user,
+            password=self.db_password,
+            host=self.db_host,
+            port=self.db_port,
+            database=self.db_name,
+        )
 
     # Built SPA served by the API (single-container deployment).
     static_dir: Path | None = None
