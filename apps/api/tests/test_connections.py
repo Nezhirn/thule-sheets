@@ -6,6 +6,8 @@ import pytest
 
 from app.config import get_settings
 from app.main import app
+from app.models import AuditLog
+from app.routers import connections as connections_router
 from tests.conftest import RAW_DSN, personal_workspace, register
 
 DEMO_SQL = """
@@ -312,6 +314,185 @@ async def test_apply_changes_is_atomic(client: httpx.AsyncClient, demo_db: None)
     # A row that is already gone is a conflict too, not a silent no-op.
     r = await client.post(f"{base}/apply", json={"deletes": [{"pk": {"id": "999999"}}]})
     assert r.status_code == 409
+
+
+LIMITS_SQL = """
+DROP SCHEMA IF EXISTS limits CASCADE;
+CREATE SCHEMA limits;
+CREATE DOMAIN limits.code4 AS varchar(4);
+CREATE TABLE limits.items (
+    sku varchar(5) PRIMARY KEY,
+    name varchar(5),
+    grade char(3),
+    flags bit(3),
+    code limits.code4,
+    tags varchar(3)[]
+);
+INSERT INTO limits.items VALUES ('ABC', 'abcde', 'x', B'101', 'c1', '{a}');
+"""
+
+
+async def test_values_too_long_are_rejected_not_truncated(client: httpx.AsyncClient) -> None:
+    db = await asyncpg.connect(RAW_DSN)
+    await db.execute(LIMITS_SQL)
+    cid = await _connection(client)
+    base = f"/api/connections/{cid}/schemas/limits/tables/items/rows"
+
+    async def stored() -> list:
+        return [list(r.values()) for r in await db.fetch("SELECT * FROM limits.items ORDER BY sku")]
+
+    try:
+        before = await stored()
+        for column, value in [
+            ("name", "abcdef"),
+            ("grade", "abcd"),
+            ("code", "c1234"),
+            ("tags", "{abcd}"),
+        ]:
+            r = await client.post(
+                f"{base}/apply",
+                json={"updates": [{"pk": {"sku": "ABC"}, "values": {column: value}}]},
+            )
+            assert r.status_code == 422, (column, r.text)
+            assert r.json()["detail"]["sqlstate"] == "22001", (column, r.text)
+        r = await client.post(
+            f"{base}/apply", json={"inserts": [{"values": {"sku": "LONGER", "name": "x"}}]}
+        )
+        assert r.status_code == 422 and r.json()["detail"]["sqlstate"] == "22001"
+        assert await stored() == before
+
+        # A value that fits is written as is; bpchar and bit keep their declared lengths.
+        r = await client.post(
+            f"{base}/apply",
+            json={
+                "inserts": [
+                    {
+                        "values": {
+                            "sku": "N1",
+                            "name": "ok",
+                            "grade": "ab",
+                            "flags": "011",
+                            "code": "c9",
+                            "tags": "{x,yz}",
+                        }
+                    }
+                ]
+            },
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["inserted"][0] == ["N1", "ok", "ab", "011", "c9", "{x,yz}"]
+
+        # Filters and row keys compare with the full value, not a truncated one.
+        page = await client.post(
+            base,
+            json={
+                "offset": 0,
+                "limit": 10,
+                "filters": [{"column": "name", "op": "eq", "value": "abcdeXYZ"}],
+            },
+        )
+        assert page.status_code == 200 and page.json()["rows"] == []
+        r = await client.post(f"{base}/apply", json={"deletes": [{"pk": {"sku": "ABCXYZ"}}]})
+        assert r.status_code == 409
+        assert len(await stored()) == 2
+    finally:
+        await db.execute("DROP SCHEMA limits CASCADE")
+        await db.close()
+
+
+async def test_paging_without_primary_key_is_stable(client: httpx.AsyncClient) -> None:
+    db = await asyncpg.connect(RAW_DSN)
+    await db.execute(
+        """
+        DROP SCHEMA IF EXISTS paging CASCADE;
+        CREATE SCHEMA paging;
+        CREATE TABLE paging.events (n int, kind text);
+        INSERT INTO paging.events SELECT g, (ARRAY['a', 'b', 'c'])[1 + g % 3]
+        FROM generate_series(1, 1000) g;
+        CREATE VIEW paging.events_view AS SELECT * FROM paging.events;
+        """
+    )
+    cid = await _connection(client)
+    try:
+        for table in ("events", "events_view"):
+            base = f"/api/connections/{cid}/schemas/paging/tables/{table}/rows"
+            for sort in ([], [{"column": "kind", "desc": False}]):
+                seen: list[str] = []
+                for offset in range(0, 1000, 50):
+                    body = {"offset": offset, "limit": 50, "sort": sort, "count": offset == 0}
+                    page = (await client.post(base, json=body)).json()
+                    if offset == 0:
+                        assert page["total"] == 1000 and page["total_exact"] is True
+                    else:
+                        assert page["total_exact"] is False
+                    seen += [row[0] for row in page["rows"]]
+                assert sorted(seen, key=int) == [str(n) for n in range(1, 1001)], (table, sort)
+    finally:
+        await db.execute("DROP SCHEMA paging CASCADE")
+        await db.close()
+
+
+async def test_slow_pool_does_not_block_other_connections(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = await _connection(client)
+    body = {
+        "workspace_id": await personal_workspace(client),
+        "name": "Вторая",
+        "host": "127.0.0.1",
+        "port": 55432,
+        "database": "thule_sheets_test",
+        "username": "thule",
+        "password": "thule",
+        "sslmode": "disable",
+    }
+    second = (await client.post("/api/connections", json=body)).json()["id"]
+    slow = asyncio.create_task(
+        client.post(f"/api/connections/{first}/query", json={"sql": "SELECT pg_sleep(3)"})
+    )
+    await asyncio.sleep(0.5)
+    started = asyncio.get_running_loop().time()
+    # Changing the settings replaces the pool that the slow query is still using.
+    r = await client.patch(f"/api/connections/{first}", json={"read_only": True})
+    assert r.status_code == 200
+    r = await client.post(f"/api/connections/{second}/query", json={"sql": "SELECT 1"})
+    assert r.status_code == 200
+    r = await client.post(f"/api/connections/{first}/query", json={"sql": "SELECT 1"})
+    assert r.status_code == 200
+    assert asyncio.get_running_loop().time() - started < 1.5
+    assert (await slow).status_code == 200
+
+    # All five pooled connections busy: a request gives up instead of waiting forever.
+    monkeypatch.setattr(connections_router, "ACQUIRE_TIMEOUT", 0.5)
+    busy = [
+        asyncio.create_task(
+            client.post(f"/api/connections/{second}/query", json={"sql": "SELECT pg_sleep(2)"})
+        )
+        for _ in range(5)
+    ]
+    await asyncio.sleep(0.5)
+    r = await client.post(f"/api/connections/{second}/query", json={"sql": "SELECT 1"})
+    assert r.status_code == 503, r.text
+    assert [b.status_code for b in await asyncio.gather(*busy)] == [200] * 5
+
+
+async def test_saved_changes_are_reported_even_if_audit_fails(
+    client: httpx.AsyncClient, demo_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cid = await _connection(client)
+    base = f"/api/connections/{cid}/schemas/demo/tables/orders/rows"
+
+    def broken_audit(**fields: object) -> AuditLog:
+        return AuditLog(**{**fields, "target_type": None})  # NOT NULL violation on commit
+
+    monkeypatch.setattr(connections_router, "AuditLog", broken_audit)
+    r = await client.post(
+        f"{base}/apply", json={"inserts": [{"values": {"customer_id": "1", "amount": "5"}}]}
+    )
+    assert r.status_code == 200, r.text
+    assert len(r.json()["inserted"]) == 1
+    page = (await client.post(base, json={"offset": 0, "limit": 100})).json()
+    assert len(page["rows"]) == 26
 
 
 async def test_read_only_connection_and_queries(client: httpx.AsyncClient, demo_db: None) -> None:

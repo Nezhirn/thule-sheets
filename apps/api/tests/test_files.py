@@ -1,12 +1,24 @@
 import io
+import time
+import zipfile
+from collections.abc import Callable
 
 import httpx
+import pytest
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.worksheet.worksheet import Worksheet
 
+from app.services import xlsx
 from app.services.templates import finance_workbook
-from app.services.xlsx import snapshot_to_csv, snapshot_to_xlsx, xlsx_to_snapshot
+from app.services.xlsx import (
+    ConversionError,
+    csv_to_snapshot,
+    snapshot_to_csv,
+    snapshot_to_xlsx,
+    xlsx_to_snapshot,
+)
 from tests.conftest import personal_workspace, register
 
 
@@ -48,6 +60,99 @@ def test_xlsx_import_maps_values_styles_and_layout() -> None:
     assert first["freeze"]["ySplit"] == 1
     assert second["cellData"]["0"]["0"]["f"] == "=Данные!B3*2"
     assert snapshot["resources"][0]["name"] == "SHEET_DATA_VALIDATION_PLUGIN"
+
+
+def _xlsx(fill: Callable[[Worksheet], None]) -> bytes:
+    wb = Workbook()
+    fill(wb.active)
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
+
+
+def test_xlsx_import_reads_only_stored_cells() -> None:
+    def fill(ws: Worksheet) -> None:
+        ws["A1"] = "start"
+        ws["XFD1048576"] = "end"  # the last cell of a sheet: 17 billion positions
+
+    started = time.perf_counter()
+    snapshot = xlsx_to_snapshot(_xlsx(fill), "Sparse")
+    assert time.perf_counter() - started < 10
+    sheet = snapshot["sheets"][snapshot["sheetOrder"][0]]
+    assert sheet["cellData"] == {
+        "0": {"0": {"v": "start", "t": 1}},
+        "1048575": {"16383": {"v": "end", "t": 1}},
+    }
+
+
+def test_xlsx_import_limits_are_checked_before_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fill(ws: Worksheet) -> None:
+        for r in range(1, 21):
+            ws.cell(r, 1, r)
+
+    data = _xlsx(fill)
+    monkeypatch.setattr(xlsx, "MAX_CELLS", 10)
+    with pytest.raises(ConversionError, match="Too many cells"):
+        xlsx_to_snapshot(data, "Много")
+    monkeypatch.setattr(xlsx, "MAX_CELLS", 500_000)
+    monkeypatch.setattr(xlsx, "MAX_SHEET_XML_BYTES", 100)
+    with pytest.raises(ConversionError, match="too large"):
+        xlsx_to_snapshot(data, "Много")
+    with pytest.raises(ConversionError, match="not a valid XLSX"):
+        xlsx_to_snapshot(b"not a zip", "Мусор")
+
+
+def test_xlsx_import_keeps_cached_formula_results() -> None:
+    data = _sample_xlsx()
+    # openpyxl does not compute formulas; write a cached result like Excel does.
+    patched = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(patched, "w") as target:
+        for item in source.infolist():
+            content = source.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                content = content.replace(
+                    b"<f>SUM(B1:B2)</f><v />", b"<f>SUM(B1:B2)</f><v>42.5</v>"
+                )
+            target.writestr(item, content)
+    snapshot = xlsx_to_snapshot(patched.getvalue(), "Кэш")
+    cell = snapshot["sheets"][snapshot["sheetOrder"][0]]["cellData"]["2"]["1"]
+    assert cell["f"] == "=SUM(B1:B2)" and cell["v"] == 42.5
+
+
+def _csv_cells(text: str) -> dict[str, dict[str, dict]]:
+    snapshot = csv_to_snapshot(text.encode(), "CSV")
+    return next(iter(snapshot["sheets"].values()))["cellData"]
+
+
+def test_csv_import_keeps_codes_and_long_numbers_exact() -> None:
+    row = (
+        "12345678901234567890\t9007199254740993\t123456789012345\t00123\t-007\t0\t0,5\t"
+        "1\u00a0234\u00a0567\t1e3\t-2.50\t0.000123\t1.10000000000000000"
+    )
+    header = "\t".join(f"c{c}" for c in range(12))
+    cells = _csv_cells(f"{header}\n{row}\n")["1"]
+    assert [cells[str(c)] for c in range(12)] == [
+        {"v": "12345678901234567890", "t": 1},
+        {"v": "9007199254740993", "t": 1},
+        {"v": 123456789012345, "t": 2},
+        {"v": "00123", "t": 1},
+        {"v": "-007", "t": 1},
+        {"v": 0, "t": 2},
+        {"v": 0.5, "t": 2},
+        {"v": 1234567, "t": 2},
+        {"v": 1000, "t": 2},
+        {"v": -2.5, "t": 2},
+        {"v": 0.000123, "t": 2},
+        {"v": 1.1, "t": 2},
+    ]
+
+
+def test_csv_import_rejects_malformed_files_and_drops_nul() -> None:
+    assert _csv_cells("a\x00b,c\n")["0"]["0"] == {"v": "ab", "t": 1}
+    with pytest.raises(ConversionError, match="Malformed CSV"):
+        csv_to_snapshot(('"' + "x" * 200_000 + '"\n').encode(), "CSV")
 
 
 def test_finance_template_roundtrips_to_xlsx() -> None:
@@ -118,6 +223,19 @@ async def test_import_and_export_endpoints(client: httpx.AsyncClient) -> None:
     cells = next(iter(wb["snapshot"]["sheets"].values()))["cellData"]
     assert cells["1"]["1"] == {"v": 1.5, "t": 2}
     assert cells["2"]["1"]["t"] == 4  # formulas from CSV stay text
+
+    r = await client.post(
+        "/api/workbooks/import",
+        data={"workspace_id": ws},
+        files={"file": ("nul.csv", b"a\x00b;1\n", "text/csv")},
+    )
+    assert r.status_code == 201, r.text
+    r = await client.post(
+        "/api/workbooks/import",
+        data={"workspace_id": ws},
+        files={"file": ("long.csv", b'"' + b"x" * 200_000 + b'"\n', "text/csv")},
+    )
+    assert r.status_code == 422, r.text
 
     r = await client.post(
         "/api/workbooks/import",

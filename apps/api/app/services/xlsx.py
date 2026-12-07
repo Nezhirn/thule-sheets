@@ -10,6 +10,7 @@ import io
 import json
 import re
 import secrets
+import zipfile
 from datetime import date, datetime, time
 from typing import Any
 
@@ -28,6 +29,9 @@ from openpyxl.worksheet.worksheet import Worksheet
 from app.services.templates import APP_VERSION, LOCALE
 
 MAX_CELLS = 500_000
+# Uncompressed worksheet XML a workbook may carry. openpyxl keeps every parsed cell in
+# memory, and a 20 MB upload can unpack to gigabytes; 500 000 cells take well under this.
+MAX_SHEET_XML_BYTES = 200 * 1024 * 1024
 
 STRING, NUMBER, BOOLEAN, FORCE_STRING = 1, 2, 3, 4
 
@@ -183,25 +187,36 @@ class _StyleRegistry:
         return self._ids[key]
 
 
+def _stored_cells(ws: Worksheet) -> dict[tuple[int, int], Any]:
+    """The cells present in the file.
+
+    `iter_rows()` walks the whole used rectangle and creates a cell object for every
+    position in it: a file with A1 and one cell in row 300 000 took gigabytes.
+    """
+    return ws._cells  # noqa: SLF001 - openpyxl has no public accessor for stored cells
+
+
 def _import_sheet(
-    ws: Worksheet, ws_values: Worksheet, registry: _StyleRegistry, budget: list[int]
+    ws: Worksheet, ws_values: Worksheet | None, registry: _StyleRegistry, budget: list[int]
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     sheet_id = _uid()
     cell_data: dict[str, dict[str, Any]] = {}
-    for row in ws.iter_rows():
-        for cell in row:
-            if not isinstance(cell, Cell):
-                continue
-            cached = ws_values.cell(cell.row, cell.column).value if cell.data_type == "f" else None
-            entry = _import_value(cell, cached) or {}
-            if cell.has_style and (style := _style_from_cell(cell)):
-                entry["s"] = registry.add(style)
-            if not entry:
-                continue
-            budget[0] -= 1
-            if budget[0] < 0:
-                raise ConversionError(f"Too many cells, the limit is {MAX_CELLS}")
-            cell_data.setdefault(str(cell.row - 1), {})[str(cell.column - 1)] = entry
+    cached_cells = _stored_cells(ws_values) if ws_values is not None else {}
+    for (row, column), cell in sorted(_stored_cells(ws).items()):
+        if not isinstance(cell, Cell):
+            continue
+        cached = None
+        if cell.data_type == "f" and (stored := cached_cells.get((row, column))) is not None:
+            cached = stored.value
+        entry = _import_value(cell, cached) or {}
+        if cell.has_style and (style := _style_from_cell(cell)):
+            entry["s"] = registry.add(style)
+        if not entry:
+            continue
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise ConversionError(f"Too many cells, the limit is {MAX_CELLS}")
+        cell_data.setdefault(str(row - 1), {})[str(column - 1)] = entry
 
     column_data: dict[str, Any] = {}
     for letter, dim in ws.column_dimensions.items():
@@ -316,17 +331,47 @@ def _workbook_snapshot(
     }
 
 
-def xlsx_to_snapshot(data: bytes, title: str) -> dict[str, Any]:
+def _check_archive(data: bytes) -> None:
+    """Reject workbooks whose sheets unpack to more XML than the import can hold in memory."""
     try:
-        wb = load_workbook(io.BytesIO(data), data_only=False)
-        wb_values = load_workbook(io.BytesIO(data), data_only=True)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            unpacked = sum(
+                info.file_size
+                for info in archive.infolist()
+                if info.filename.startswith("xl/worksheets/")
+                or info.filename == "xl/sharedStrings.xml"
+            )
+    except zipfile.BadZipFile as exc:
+        raise ConversionError("File is not a valid XLSX workbook") from exc
+    if unpacked > MAX_SHEET_XML_BYTES:
+        raise ConversionError(f"Workbook is too large, the limit is {MAX_CELLS} cells")
+
+
+def _load(data: bytes, *, data_only: bool) -> XlWorkbook:
+    try:
+        return load_workbook(io.BytesIO(data), data_only=data_only)
     except Exception as exc:  # openpyxl raises a variety of exceptions for bad files
         raise ConversionError("File is not a valid XLSX workbook") from exc
+
+
+def xlsx_to_snapshot(data: bytes, title: str) -> dict[str, Any]:
+    _check_archive(data)
+    wb = _load(data, data_only=False)
+    if sum(len(_stored_cells(ws)) for ws in wb.worksheets) > MAX_CELLS:
+        raise ConversionError(f"Too many cells, the limit is {MAX_CELLS}")
+    has_formulas = any(
+        getattr(cell, "data_type", None) == "f"
+        for ws in wb.worksheets
+        for cell in _stored_cells(ws).values()
+    )
+    # Cached formula results live only in the data_only view; read it only when needed.
+    wb_values = _load(data, data_only=True) if has_formulas else None
     registry = _StyleRegistry()
     budget = [MAX_CELLS]
     sheets, rules = [], {}
     for ws in wb.worksheets:
-        sheet, sheet_rules = _import_sheet(ws, wb_values[ws.title], registry, budget)
+        values = wb_values[ws.title] if wb_values is not None else None
+        sheet, sheet_rules = _import_sheet(ws, values, registry, budget)
         sheets.append(sheet)
         if sheet_rules:
             rules[sheet["id"]] = sheet_rules
@@ -335,22 +380,33 @@ def xlsx_to_snapshot(data: bytes, title: str) -> dict[str, Any]:
     return _workbook_snapshot(title, sheets, registry.styles, rules)
 
 
+CSV_NUMBER = re.compile(r"-?(\d+)(?:\.(\d+))?(?:[eE][-+]?\d+)?")
+# Digits a spreadsheet number (an IEEE double) holds exactly.
+SIGNIFICANT_DIGITS = 15
+
+
 def _parse_csv_value(raw: str) -> dict[str, Any] | None:
     text = raw.strip()
     if not text:
         return None
     if text.startswith("="):
         return {"v": raw, "t": FORCE_STRING}  # never execute formulas from CSV
-    candidate = text.replace(" ", "").replace(" ", "")
+    candidate = text.replace(" ", "").replace("\u00a0", "").replace("\u202f", "")
     if re.fullmatch(r"-?\d+,\d+", candidate):
         candidate = candidate.replace(",", ".")
-    if re.fullmatch(r"-?\d+(\.\d+)?([eE][-+]?\d+)?", candidate):
-        number = float(candidate)
-        return {
-            "v": int(number) if number.is_integer() and "." not in candidate else number,
-            "t": NUMBER,
-        }
-    return {"v": raw, "t": STRING}
+    match = CSV_NUMBER.fullmatch(candidate)
+    if not match:
+        return {"v": raw, "t": STRING}
+    integer, fraction = match.group(1), match.group(2) or ""
+    significant = (integer + fraction.rstrip("0")).lstrip("0")
+    # Codes and identifiers stay text: leading zeros (00123) would be dropped and long
+    # numbers (account numbers, 64-bit ids) rounded by a numeric cell.
+    if (len(integer) > 1 and integer.startswith("0")) or len(significant) > SIGNIFICANT_DIGITS:
+        return {"v": raw, "t": STRING}
+    if candidate.lstrip("-").isdigit():
+        return {"v": int(candidate), "t": NUMBER}
+    number = float(candidate)
+    return {"v": int(number) if number.is_integer() and not fraction else number, "t": NUMBER}
 
 
 def csv_to_snapshot(data: bytes, title: str) -> dict[str, Any]:
@@ -362,6 +418,8 @@ def csv_to_snapshot(data: bytes, title: str) -> dict[str, Any]:
             continue
     else:
         raise ConversionError("Unsupported CSV encoding")
+    # PostgreSQL cannot store NUL in the JSON snapshot.
+    text = text.replace("\x00", "")
     sample = text[:8192]
     try:
         dialect: Any = csv.Sniffer().sniff(sample, delimiters=",;\t|")
@@ -371,16 +429,19 @@ def csv_to_snapshot(data: bytes, title: str) -> dict[str, Any]:
     max_col = 0
     count = 0
     rows = 0
-    for r, row in enumerate(csv.reader(io.StringIO(text), dialect)):
-        rows = r + 1
-        for c, raw in enumerate(row):
-            if (value := _parse_csv_value(raw)) is None:
-                continue
-            count += 1
-            if count > MAX_CELLS:
-                raise ConversionError(f"Too many cells, the limit is {MAX_CELLS}")
-            cell_data.setdefault(str(r), {})[str(c)] = value
-            max_col = max(max_col, c + 1)
+    try:
+        for r, row in enumerate(csv.reader(io.StringIO(text), dialect)):
+            rows = r + 1
+            for c, raw in enumerate(row):
+                if (value := _parse_csv_value(raw)) is None:
+                    continue
+                count += 1
+                if count > MAX_CELLS:
+                    raise ConversionError(f"Too many cells, the limit is {MAX_CELLS}")
+                cell_data.setdefault(str(r), {})[str(c)] = value
+                max_col = max(max_col, c + 1)
+    except csv.Error as exc:
+        raise ConversionError(f"Malformed CSV: {exc}") from exc
     sheet = {
         "id": _uid(),
         "name": "Лист1",

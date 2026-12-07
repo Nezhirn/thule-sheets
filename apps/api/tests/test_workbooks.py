@@ -9,8 +9,11 @@ from tests.conftest import RAW_DSN, personal_workspace, register
 
 async def test_register_login_me_logout(client: httpx.AsyncClient) -> None:
     await register(client, "Anna@Example.com", "Анна")
-    me = (await client.get("/api/auth/me")).json()
+    me_response = await client.get("/api/auth/me")
+    me = me_response.json()
     assert me["email"] == "anna@example.com"
+    # Each visit renews the session cookie.
+    assert "set-cookie" in me_response.headers
 
     dup = await client.post(
         "/api/auth/register",
@@ -32,6 +35,14 @@ async def test_register_login_me_logout(client: httpx.AsyncClient) -> None:
     assert ok.status_code == 200
     workspaces = (await client.get("/api/workspaces")).json()
     assert [w["name"] for w in workspaces] == ["Личные", "Работа"]
+
+
+async def test_concurrent_registration_is_a_conflict(client: httpx.AsyncClient) -> None:
+    body = {"email": "twice@example.com", "name": "Двойной клик", "password": "password123"}
+    responses = await asyncio.gather(
+        *(client.post("/api/auth/register", json=body) for _ in range(4))
+    )
+    assert sorted(r.status_code for r in responses) == [201, 409, 409, 409]
 
 
 async def test_workbook_lifecycle(client: httpx.AsyncClient) -> None:
@@ -107,6 +118,27 @@ async def test_sharing_and_permissions(client: httpx.AsyncClient) -> None:
     client.cookies.update(owner_cookies)
     other_ws = (await client.post("/api/workspaces", json={"name": "Проекты"})).json()
     assert other_ws["role"] == "owner"
+
+
+async def test_created_workbook_reports_the_creators_role(client: httpx.AsyncClient) -> None:
+    await register(client, "member@example.com", "Member")
+    client.cookies.clear()
+    await register(client, "lead@example.com", "Lead")
+    team = (await client.post("/api/workspaces", json={"name": "Команда"})).json()
+    r = await client.put(
+        f"/api/workspaces/{team['id']}/members",
+        json={"email": "member@example.com", "role": "editor"},
+    )
+    assert r.status_code == 200
+
+    client.cookies.clear()
+    await client.post(
+        "/api/auth/login", json={"email": "member@example.com", "password": "password123"}
+    )
+    created = (await client.post("/api/workbooks", json={"workspace_id": team["id"]})).json()
+    assert created["role"] == "editor"
+    reopened = (await client.get(f"/api/workbooks/{created['id']}")).json()
+    assert reopened["role"] == created["role"]
 
 
 def _snapshot(value: str) -> dict:

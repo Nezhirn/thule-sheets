@@ -1,4 +1,6 @@
+import contextlib
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -26,6 +28,7 @@ from app.pg.pools import (
 )
 from app.security import encrypt_secret
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/connections", tags=["connections"])
 
 SslMode = Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
@@ -80,6 +83,8 @@ class RowsQuery(BaseModel):
     limit: int = Field(default=200, ge=1)
     filters: list[catalog.FilterIn] = Field(default_factory=list, max_length=20)
     sort: list[catalog.SortIn] = Field(default_factory=list, max_length=5)
+    # count(*) can take seconds on large tables; the client needs it for the first block only.
+    count: bool = True
 
 
 FormatRowKey = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -181,31 +186,57 @@ async def _get_connection(
     return conn
 
 
+# How long a request waits for a free pooled connection (or a new one to open).
+ACQUIRE_TIMEOUT = 15
+
+
 @asynccontextmanager
 async def _acquire(conn: DbConnection) -> AsyncIterator[asyncpg.Connection]:
     try:
         pool = await pools.get(conn.id, params_from_model(conn))
-        async with pool.acquire() as connection:
-            yield connection
+        connection = await pool.acquire(timeout=ACQUIRE_TIMEOUT)
+    except HTTPException:
+        raise
+    except TimeoutError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Database is busy or not responding, try again"
+        ) from exc
+    except Exception as exc:
+        raise _db_error(exc) from exc
+    try:
+        yield connection
     except HTTPException:
         raise
     except Exception as exc:
         raise _db_error(exc) from exc
+    finally:
+        await pool.release(connection)
 
 
 async def _audit(
     session: SessionDep, user: User, action: str, conn: DbConnection, details: dict[str, Any]
 ) -> None:
+    """Record a change already committed to the user's database.
+
+    A failure here is logged, not returned: the client would take the change as unsaved
+    and send it again, inserting the new rows twice.
+    """
+    target_id = str(conn.id)  # ORM attributes are unreadable after a failed flush
     session.add(
         AuditLog(
             user_id=user.id,
             action=action,
             target_type="db_connection",
-            target_id=str(conn.id),
+            target_id=target_id,
             details=details,
         )
     )
-    await session.commit()
+    try:
+        await session.commit()
+    except Exception:
+        logger.exception("Audit record %s for connection %s was not written", action, target_id)
+        with contextlib.suppress(Exception):
+            await session.rollback()
 
 
 # ------------------------------------------------------------------ CRUD
@@ -384,7 +415,13 @@ async def get_rows(
         try:
             info = await catalog.table_info(db, schema, table)
             return await catalog.fetch_rows(
-                db, info, offset=query.offset, limit=limit, filters=query.filters, sort=query.sort
+                db,
+                info,
+                offset=query.offset,
+                limit=limit,
+                filters=query.filters,
+                sort=query.sort,
+                count=query.count,
             )
         except Exception as exc:
             raise _db_error(exc) from exc
@@ -431,25 +468,31 @@ async def save_table_formats(
     await _get_connection(session, connection_id, user, Role.viewer)
     # One value per cell and a consistent lock order for overlapping batches.
     styles = {(cell.row_key, cell.column_name): cell.style for cell in data.cells}
-    statement = insert(DbCellFormat).values([
-        {
-            "connection_id": connection_id,
-            "user_id": user.id,
-            "schema_name": schema,
-            "table_name": table,
-            "row_key": row_key,
-            "column_name": column_name,
-            "style": style,
-        }
-        for (row_key, column_name), style in sorted(styles.items())
-    ])
+    statement = insert(DbCellFormat).values(
+        [
+            {
+                "connection_id": connection_id,
+                "user_id": user.id,
+                "schema_name": schema,
+                "table_name": table,
+                "row_key": row_key,
+                "column_name": column_name,
+                "style": style,
+            }
+            for (row_key, column_name), style in sorted(styles.items())
+        ]
+    )
     if data.import_legacy:
         statement = statement.on_conflict_do_nothing()
     else:
         statement = statement.on_conflict_do_update(
             index_elements=[
-                DbCellFormat.connection_id, DbCellFormat.user_id, DbCellFormat.schema_name,
-                DbCellFormat.table_name, DbCellFormat.row_key, DbCellFormat.column_name,
+                DbCellFormat.connection_id,
+                DbCellFormat.user_id,
+                DbCellFormat.schema_name,
+                DbCellFormat.table_name,
+                DbCellFormat.row_key,
+                DbCellFormat.column_name,
             ],
             set_={"style": statement.excluded.style},
         )

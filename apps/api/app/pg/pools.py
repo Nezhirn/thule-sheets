@@ -94,18 +94,32 @@ async def open_connection(params: ConnParams) -> asyncpg.Connection:
     )
 
 
+POOL_CLOSE_TIMEOUT = 10
+
+
 class PoolManager:
+    """One pool per saved connection.
+
+    Pools are created under a per-connection lock, so a slow host (DNS, TCP or TLS
+    handshake) only delays requests to that connection. A replaced pool is closed in the
+    background: `close()` waits for every borrowed connection, and a long query must not
+    stall the request that changed the settings.
+    """
+
     def __init__(self) -> None:
         self._pools: dict[uuid.UUID, tuple[ConnParams, asyncpg.Pool]] = {}
-        self._lock = asyncio.Lock()
+        self._locks: dict[uuid.UUID, asyncio.Lock] = {}
+        self._closing: set[asyncio.Task[None]] = set()
 
     async def get(self, connection_id: uuid.UUID, params: ConnParams) -> asyncpg.Pool:
-        async with self._lock:
+        cached = self._pools.get(connection_id)
+        if cached and cached[0] == params:
+            return cached[1]
+        lock = self._locks.setdefault(connection_id, asyncio.Lock())
+        async with lock:
             cached = self._pools.get(connection_id)
             if cached and cached[0] == params:
                 return cached[1]
-            if cached:
-                await cached[1].close()
             await check_host_allowed(params.host, params.port)
             pool = await asyncpg.create_pool(
                 host=params.host,
@@ -118,23 +132,38 @@ class PoolManager:
                 min_size=0,
                 max_size=5,
                 max_inactive_connection_lifetime=300,
+                # The server cancels at statement_timeout; this frees the connection when
+                # the network drops and the answer never comes.
+                command_timeout=get_settings().db_statement_timeout_ms / 1000 + 10,
                 server_settings=_server_settings(params),
             )
             self._pools[connection_id] = (params, pool)
-            return pool
+        if cached:
+            self._close_later(cached[1])
+        return pool
+
+    def _close_later(self, pool: asyncpg.Pool) -> None:
+        task = asyncio.create_task(self._close(pool))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+
+    @staticmethod
+    async def _close(pool: asyncpg.Pool) -> None:
+        try:
+            await asyncio.wait_for(pool.close(), POOL_CLOSE_TIMEOUT)
+        except TimeoutError:
+            pool.terminate()
 
     async def drop(self, connection_id: uuid.UUID) -> None:
-        async with self._lock:
-            cached = self._pools.pop(connection_id, None)
+        cached = self._pools.pop(connection_id, None)
         if cached:
-            await cached[1].close()
+            self._close_later(cached[1])
 
     async def close_all(self) -> None:
-        async with self._lock:
-            pools = list(self._pools.values())
-            self._pools.clear()
-        for _, pool in pools:
-            await pool.close()
+        pools = [pool for _, pool in self._pools.values()]
+        self._pools.clear()
+        self._locks.clear()
+        await asyncio.gather(*(self._close(pool) for pool in pools), *self._closing)
 
 
 pools = PoolManager()

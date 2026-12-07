@@ -3,8 +3,10 @@
 Safety rules:
 - identifiers are never taken from the request as-is: every schema, table and
   column name is checked against the catalog and quoted;
-- values are always bound parameters, sent as text and cast to the column type
-  reported by the catalog (`format_type`);
+- values are always bound parameters, sent as text and cast to the column's type
+  without its modifier (`cast_type`): an explicit cast to `varchar(20)` or to a
+  domain over it would silently truncate, while the implicit assignment to the
+  column makes PostgreSQL reject a value that does not fit;
 - ad-hoc queries run in a READ ONLY transaction through a prepared statement,
   which rejects multiple statements.
 """
@@ -70,6 +72,9 @@ class Column:
     enum_values: list[str] | None
     comment: str | None
     references: dict[str, str] | None = None
+    # Type for casting bound values: the column's base type without modifiers
+    # (`character varying`, not `character varying(20)`; a domain's base type).
+    cast_type: str = ""
 
 
 @dataclass
@@ -175,7 +180,16 @@ async def table_info(conn: asyncpg.Connection, schema: str, table: str) -> Table
                a.attidentity <> '' AS is_identity, a.attgenerated <> '' AS is_generated,
                (SELECT array_agg(e.enumlabel ORDER BY e.enumsortorder)
                   FROM pg_enum e WHERE e.enumtypid = a.atttypid) AS enum_values,
-               col_description(a.attrelid, a.attnum) AS comment
+               col_description(a.attrelid, a.attnum) AS comment,
+               -- format_type(oid, -1), not (oid, NULL): with NULL `bpchar` and `bit`
+               -- come out as `character` and `bit`, which the parser reads as length 1.
+               (WITH RECURSIVE b(oid, typtype, typbasetype) AS (
+                    SELECT t.oid, t.typtype, t.typbasetype
+                    UNION ALL
+                    SELECT bt.oid, bt.typtype, bt.typbasetype
+                    FROM pg_type bt JOIN b ON bt.oid = b.typbasetype
+                    WHERE b.typtype = 'd'
+                ) SELECT format_type(b.oid, -1) FROM b WHERE b.typtype <> 'd') AS cast_type
         FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
         WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
         ORDER BY a.attnum
@@ -221,6 +235,7 @@ async def table_info(conn: asyncpg.Connection, schema: str, table: str) -> Table
             enum_values=c["enum_values"],
             comment=c["comment"],
             references=refs.get(c["name"]),
+            cast_type=c["cast_type"] or c["type"],
         )
         for c in cols
     ]
@@ -262,7 +277,7 @@ class _Params:
 
 
 def _cast(placeholder: str, column: Column) -> str:
-    return f"{placeholder}::text::{column.type}"
+    return f"{placeholder}::text::{column.cast_type or column.type}"
 
 
 def _escape_like(value: str) -> str:
@@ -297,6 +312,17 @@ def _select_list(info: TableInfo) -> str:
     return ", ".join(f"{quote_ident(c.name)}::text" for c in info.columns)
 
 
+def _tiebreaker(info: TableInfo) -> list[str]:
+    """Order that makes rows with equal sort keys come out the same way in every block."""
+    if info.primary_key:
+        return [f"t.{quote_ident(k)}" for k in info.primary_key]
+    if info.kind in ("table", "materialized_view"):
+        return ["t.ctid"]
+    if info.kind == "partitioned":
+        return ["t.tableoid", "t.ctid"]  # ctid repeats across partitions
+    return ["t::text"]  # views and foreign tables: identical rows are indistinguishable anyway
+
+
 async def fetch_rows(
     conn: asyncpg.Connection,
     info: TableInfo,
@@ -305,6 +331,7 @@ async def fetch_rows(
     limit: int,
     filters: list[FilterIn],
     sort: list[SortIn],
+    count: bool = True,
 ) -> dict[str, Any]:
     params = _Params()
     where = _where(info, filters, params)
@@ -315,17 +342,31 @@ async def fetch_rows(
     # A stable order is required for offset paging.
     # The select list casts columns to text under the same names, so ORDER BY must
     # reference the table columns explicitly (t.col) to keep typed ordering.
-    order_parts += [
-        f"t.{quote_ident(k)}" for k in info.primary_key if k not in {s.column for s in sort}
-    ]
+    sorted_by = {quote_ident(s.column) for s in sort}
+    if info.primary_key or sort:
+        # The tiebreaker rides on a sort the query needs anyway; on its own (no primary
+        # key, no sort) it would sort the whole table for every block.
+        order_parts += [p for p in _tiebreaker(info) if p.removeprefix("t.") not in sorted_by]
     order = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
     limit_p, offset_p = params.add(limit), params.add(offset)
     sql = (
         f"SELECT {_select_list(info)} FROM {info.qualified} AS t{where}{order}"
         f" LIMIT {limit_p}::int OFFSET {offset_p}::int"
     )
-    rows = await conn.fetch(sql, *params.values)
-    total, exact = await _count(conn, info, filters)
+    async with conn.transaction(readonly=True):
+        if not order_parts:
+            # Unordered scans are repeatable only without synchronized and parallel scans,
+            # which start mid-table or interleave workers' rows differently on each query.
+            await conn.execute(
+                "SET LOCAL synchronize_seqscans = off;"
+                " SET LOCAL max_parallel_workers_per_gather = 0"
+            )
+        rows = await conn.fetch(sql, *params.values)
+    if count:
+        total, exact = await _count(conn, info, filters)
+    else:
+        # Later blocks: the client keeps the count of the first one.
+        total, exact = info.estimated_rows, False
     return {
         "rows": [list(r.values()) for r in rows],
         "total": total,

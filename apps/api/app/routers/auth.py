@@ -3,6 +3,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, Response, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
@@ -52,7 +53,12 @@ async def register(data: RegisterIn, response: Response, session: SessionDep) ->
         raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered")
     user = User(email=email, name=data.name.strip(), password_hash=hash_password(data.password))
     session.add(user)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        # Registered by a concurrent request (a double click) since the check above.
+        await session.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered") from exc
     for name, icon, personal in DEFAULT_WORKSPACES:
         workspace = Workspace(name=name, icon=icon, is_personal=personal, created_by=user.id)
         session.add(workspace)
@@ -78,5 +84,8 @@ async def logout(response: Response) -> None:
 
 
 @router.get("/me")
-async def me(user: CurrentUser) -> UserOut:
+async def me(user: CurrentUser, response: Response) -> UserOut:
+    # Sliding session: every visit renews the cookie, so an active user is not logged
+    # out in the middle of editing when the token reaches its fixed expiry.
+    _set_session_cookie(response, user.id)
     return UserOut(id=user.id, email=user.email, name=user.name)

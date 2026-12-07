@@ -192,7 +192,7 @@ async def list_workbooks(
 async def create_workbook(
     data: WorkbookCreate, user: CurrentUser, session: SessionDep
 ) -> WorkbookOut:
-    await require_workspace_role(session, data.workspace_id, user, Role.editor)
+    role = await require_workspace_role(session, data.workspace_id, user, Role.editor)
     make_snapshot = TEMPLATES[data.template]
     title = data.title.strip()
     workbook = Workbook(
@@ -205,7 +205,8 @@ async def create_workbook(
     )
     session.add(workbook)
     await session.commit()
-    return await _workbook_out(session, workbook, Role.owner, user)
+    # A new workbook has no shares yet: the creator's role is their workspace role.
+    return await _workbook_out(session, workbook, role, user)
 
 
 async def _workbook_out(
