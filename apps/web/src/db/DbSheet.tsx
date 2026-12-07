@@ -18,14 +18,14 @@ import { Popover } from 'radix-ui';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { api, type DbTableInfo, type FilterOp, type RowsRequest } from '../api/client';
-import { Button, Input, Select, Spinner, Tooltip, useToast } from '../components/ui';
+import { Button, Input, Select, Spinner, Tooltip, useConfirm, useToast } from '../components/ui';
 import { EMPTY_SELECTION, readSelection, type SelectionState } from '../editor/actions';
 import { FormulaBar } from '../editor/FormulaBar';
 import { useInversion } from '../editor/inversion';
 import { Toolbar } from '../editor/Toolbar';
-import { bootUniver, type FUniver } from '../editor/univer';
+import { bootUniver, focusSheet as focusSheetIn, type FUniver } from '../editor/univer';
 import { useAuth } from '../lib/auth';
-import { formatNumber } from '../lib/format';
+import { formatNumber, rowsWord } from '../lib/format';
 import { useSaveShortcut, useUnsavedGuard } from '../lib/unsaved';
 import { DbSheetController, type Query, type SheetState } from './sheetController';
 
@@ -63,10 +63,17 @@ const EMPTY_STATE: SheetState = {
 
 export function DbSheet({ connectionId, schema, table }: { connectionId: string; schema: string; table: string }) {
   const toast = useToast();
+  const confirm = useConfirm();
   const userId = useAuth().user?.id;
+  // The sheet is rebuilt whenever the table metadata changes, which drops unsaved edits,
+  // so it is read once per visit (no cache across visits) and refreshed only by «Обновить».
   const info = useQuery({
     queryKey: ['table', connectionId, schema, table],
     queryFn: () => api.table(connectionId, schema, table),
+    staleTime: Infinity,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
   const meta = info.data;
 
@@ -76,12 +83,15 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
   const [state, setState] = useState<SheetState>(EMPTY_STATE);
   const [selection, setSelection] = useState<SelectionState>(EMPTY_SELECTION);
   const [query, setQuery] = useState<Query>({ sort: [], filters: [] });
+  // Sort and filters to load when the sheet is (re)built for new metadata.
+  const queryRef = useRef(query);
   const [saving, setSaving] = useState(false);
   const [zoom, setZoom] = useState(1);
 
   const dataDirty = state.edited + state.inserted + state.deleted > 0;
   const dirty = dataDirty || state.formatsDirty;
   const [inverted, toggleInverted] = useInversion(univer);
+  useEffect(() => controller.current?.refreshHeaders(), [inverted, univer]);
 
   useEffect(() => {
     if (!meta || !container.current || !userId) return;
@@ -109,7 +119,7 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
         setZoom(sheet.getZoom());
       });
     });
-    void ctrl.load({ sort: [], filters: [] }).then(() => setSelection(readSelection(handle.api)));
+    void ctrl.load(queryRef.current).then(() => setSelection(readSelection(handle.api)));
     setUniver(handle.api);
     return () => {
       selectionSub.dispose();
@@ -117,8 +127,7 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
       ctrl.dispose();
       controller.current = null;
       setUniver(null);
-      // Univer schedules work after dispose in StrictMode remounts; defer the teardown.
-      window.setTimeout(() => handle.dispose(), 0);
+      handle.dispose();
     };
   }, [meta, connectionId, schema, table, toast, userId]);
 
@@ -142,19 +151,38 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
 
   /** Return keyboard focus to the sheet after a toolbar action. */
   function focusSheet() {
-    const host = container.current;
-    // Univer reads keystrokes from its hidden cell editor element.
-    const editor =
-      host?.querySelector<HTMLElement>('[data-u-comp="editor"][id*="INTERNAL_EDITOR"]') ??
-      host?.querySelector<HTMLElement>('[data-u-comp="editor"]');
-    editor?.focus();
+    if (container.current) focusSheetIn(container.current);
   }
 
-  function reload(next: Query = query) {
-    if (dataDirty && !window.confirm('Несохранённые изменения будут потеряны. Продолжить?')) return false;
-    void controller.current?.load(next).then((loaded) => {
-      if (loaded) setQuery(next);
-    });
+  async function reload(next: Query = query, refreshMeta = false): Promise<boolean> {
+    if (
+      dataDirty &&
+      !(await confirm({
+        title: 'Отменить несохранённые изменения?',
+        description: 'Изменённые, добавленные и удалённые строки будут сброшены.',
+        confirmLabel: 'Сбросить',
+      }))
+    ) {
+      return false;
+    }
+    void (async () => {
+      if (refreshMeta) {
+        const previous = queryRef.current;
+        queryRef.current = next;
+        const fresh = await info.refetch();
+        // New columns or types: the effect rebuilds the sheet and loads `next` itself.
+        if (fresh.data && fresh.data !== meta) {
+          setQuery(next);
+          return;
+        }
+        queryRef.current = previous;
+      }
+      const loaded = await controller.current?.load(next);
+      if (loaded) {
+        queryRef.current = next;
+        setQuery(next);
+      }
+    })();
     return true;
   }
 
@@ -165,7 +193,8 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
       </div>
     );
   }
-  if (info.isError || !meta) {
+  // A failed refresh keeps the loaded metadata: the sheet and its edits stay on screen.
+  if (!meta) {
     return <div className="p-6 text-[13px] text-bad">{(info.error as Error)?.message ?? 'Таблица недоступна'}</div>;
   }
 
@@ -181,7 +210,7 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
         <span className="shrink-0 text-[12px] text-fg-muted">
           {state.loading
             ? 'загрузка…'
-            : `${state.totalExact ? '' : '≈ '}${formatNumber(state.total)} строк${state.truncated ? ' (показан первый миллион)' : ''}`}
+            : `${state.totalExact ? '' : '≈ '}${formatNumber(state.total)} ${rowsWord(state.total)}${state.truncated ? ' (показан первый миллион)' : ''}`}
         </span>
         {meta.primary_key.length > 0 && (
           <span className="flex shrink-0 items-center gap-1 text-[12px] text-fg-subtle">
@@ -222,7 +251,7 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
             </Tooltip>
           )}
           <Tooltip label="Перечитать таблицу из базы">
-            <Button size="sm" variant="ghost" icon={<RefreshCw className="size-4" />} disabled={saving} onClick={() => reload()}>
+            <Button size="sm" variant="ghost" icon={<RefreshCw className="size-4" />} disabled={saving} onClick={() => void reload(query, true)}>
               Обновить
             </Button>
           </Tooltip>
@@ -269,7 +298,7 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
                 .filter(Boolean)
                 .join(' · ')}
             </span>
-            <Button size="sm" variant="ghost" icon={<Undo2 className="size-4" />} disabled={saving || !dataDirty} onClick={() => reload()}>
+            <Button size="sm" variant="ghost" icon={<Undo2 className="size-4" />} disabled={saving || !dataDirty} onClick={() => void reload()}>
               Отменить
             </Button>
             <Button size="sm" variant="primary" icon={<Save className="size-4" />} loading={saving} onClick={() => void save()}>
@@ -299,14 +328,14 @@ function SortControl({
 }: {
   meta: DbTableInfo;
   query: Query;
-  onApply: (sort: RowsRequest['sort']) => boolean;
+  onApply: (sort: RowsRequest['sort']) => Promise<boolean>;
 }) {
   const [open, setOpen] = useState(false);
   const current = query.sort[0];
   const [column, setColumn] = useState(current?.column ?? meta.columns[0]?.name ?? '');
 
-  function apply(desc: boolean | null) {
-    if (onApply(desc === null ? [] : [{ column, desc }])) setOpen(false);
+  async function apply(desc: boolean | null) {
+    if (await onApply(desc === null ? [] : [{ column, desc }])) setOpen(false);
   }
 
   return (
@@ -358,7 +387,7 @@ function FilterControl({
 }: {
   meta: DbTableInfo;
   query: Query;
-  onApply: (filters: RowsRequest['filters']) => boolean;
+  onApply: (filters: RowsRequest['filters']) => Promise<boolean>;
 }) {
   const [open, setOpen] = useState(false);
   const [rows, setRows] = useState<Condition[]>([]);
@@ -373,14 +402,14 @@ function FilterControl({
     setRows(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   }
 
-  function apply(next: Condition[]) {
+  async function apply(next: Condition[]) {
     const filters = next
       .filter((row) => row.column)
       .map((row) => {
         const noValue = FILTER_OPS.find((o) => o.op === row.op)?.noValue;
         return { column: row.column, op: row.op, value: noValue ? null : row.value };
       });
-    if (onApply(filters)) setOpen(false);
+    if (await onApply(filters)) setOpen(false);
   }
 
   const active = query.filters.length;

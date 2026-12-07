@@ -20,6 +20,8 @@ import {
   type RowKey,
   type RowsRequest,
 } from '../api/client';
+import { displayColor } from '../editor/actions';
+import { isInverted } from '../editor/inversion';
 import type { FUniver } from '../editor/univer';
 import { revealCell, SHEET_SCROLL_OPERATIONS } from '../editor/sheetCapacity';
 import { clipboardRows } from './clipboard';
@@ -71,8 +73,15 @@ export interface SheetState {
 interface Column {
   info: DbColumn;
   numeric: boolean;
+  /** Numbers a JS double cannot hold exactly (bigint, wide numeric): kept as text. */
+  exact: boolean;
   /** Not editable in existing rows. */
   locked: boolean;
+  /**
+   * The column's own format, written into every cell: Univer reads number formats only from
+   * the cell itself, so a column style alone neither formats values nor stops the editor from
+   * turning typed text into numbers. A shared object, so cells reuse one style.
+   */
   base: IStyleData;
 }
 
@@ -97,9 +106,27 @@ function isSafeNumber(text: string): boolean {
   return String(Number(text)) === normalized;
 }
 
-function numberPattern(type: string): string | undefined {
-  const scale = /^numeric\(\d+,\s*(\d+)\)$/.exec(type)?.[1];
-  return scale && Number(scale) > 0 ? `0.${'0'.repeat(Number(scale))}` : undefined;
+// Types whose every value round-trips through a JS number.
+const DOUBLE_TYPES = new Set(['int2', 'int4', 'float4', 'float8', 'oid']);
+const RIGHT = 3;
+/** Accent color of primary key column titles as it should appear on screen, per canvas mode. */
+const PK_HEADER_COLOR = { dark: '#A78BFA', light: '#6D28D9' }; // HorizontalAlign.RIGHT
+
+function columnFormat(info: DbColumn): { exact: boolean; base: IStyleData } {
+  if (info.category !== 'N') return { exact: false, base: { n: { pattern: '@' } } };
+  if (DOUBLE_TYPES.has(info.base_type)) return { exact: false, base: {} };
+  const numeric = /^numeric\((\d+),\s*(\d+)\)$/.exec(info.type);
+  if (numeric && Number(numeric[1]) <= 15) {
+    const scale = Number(numeric[2]);
+    return { exact: false, base: scale > 0 ? { n: { pattern: `0.${'0'.repeat(scale)}` } } : {} };
+  }
+  // bigint, numeric without precision or wider than a double, money, numeric domains:
+  // digits are kept exactly as typed and as stored, right-aligned like numbers.
+  return { exact: true, base: { n: { pattern: '@' }, ht: RIGHT } };
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 export class DbSheetController {
@@ -156,16 +183,12 @@ export class DbSheetController {
       (message) => this.notice(message, 'error'),
     );
     const pk = new Set(meta.primary_key);
-    this.columns = meta.columns.map((info) => {
-      const numeric = info.category === 'N';
-      const pattern = numeric ? numberPattern(info.type) : '@';
-      return {
-        info,
-        numeric,
-        locked: !meta.can_update || pk.has(info.name) || info.is_generated,
-        base: pattern ? { n: { pattern } } : {},
-      };
-    });
+    this.columns = meta.columns.map((info) => ({
+      info,
+      numeric: info.category === 'N',
+      locked: !meta.can_update || pk.has(info.name) || info.is_generated,
+      ...columnFormat(info),
+    }));
     this.listen();
   }
 
@@ -252,6 +275,7 @@ export class DbSheetController {
       limit: BLOCK,
       sort: query.sort,
       filters: query.filters,
+      count: block === 0,
     });
   }
 
@@ -265,6 +289,7 @@ export class DbSheetController {
       cellData[r] = this.rowCells(row, this.formats.get(this.keyOf(row)));
       this.remember(r, row);
     });
+    Object.assign(cellData, this.blankCells(Math.max(firstRows.length, this.total), this.rowCount));
     this.loaded.add(0);
 
     const columnData: Record<number, IColumnData> = {};
@@ -319,19 +344,33 @@ export class DbSheetController {
     }
     const workbook = this.api.getActiveWorkbook();
     workbook?.setEditable(this.canEdit);
+    this.refreshHeaders();
+  }
+
+  /** Column titles, with primary key columns highlighted. Call again after the canvas inversion changes. */
+  refreshHeaders() {
+    if (!this.unitId) return;
+    // Univer's dark mode inverts header colors too; the inversion is its own inverse, so the
+    // pre-inverted color shows as the light accent on the dark canvas.
+    const color = isInverted() ? displayColor(PK_HEADER_COLOR.dark) : PK_HEADER_COLOR.light;
     const pk = new Set(this.options.meta.primary_key);
     const columnsCfg: Record<number, string | { text: string; fontColor?: string }> = {};
     this.columns.forEach((col, c) => {
-      columnsCfg[c] = pk.has(col.info.name) ? { text: col.info.name, fontColor: '#A78BFA' } : col.info.name;
+      columnsCfg[c] = pk.has(col.info.name) ? { text: col.info.name, fontColor: color } : col.info.name;
     });
     this.applyHeaders(columnsCfg, this.unitId);
   }
 
-  /** Column titles need the sheet renderer, which appears a few frames after creation. */
+  /**
+   * Column titles need the sheet renderer, which appears a few frames after creation.
+   * Univer keeps header customization in a layout shared by every workbook of the instance,
+   * so the row marks of the previous build are replaced here as well.
+   */
   private applyHeaders(columnsCfg: Record<number, string | { text: string; fontColor?: string }>, unitId: string, attempt = 0) {
     if (unitId !== this.unitId) return;
     try {
       this.sheet()?.customizeColumnHeader({ columnsCfg });
+      this.sheet()?.customizeRowHeader({ rowsCfg: this.rowMarks() });
     } catch {
       if (attempt < 50) window.setTimeout(() => this.applyHeaders(columnsCfg, unitId, attempt + 1), 50);
     }
@@ -340,15 +379,31 @@ export class DbSheetController {
   private rowCells(row: Text[], styles?: CellStyles): Record<number, ICellData> {
     const cells: Record<number, ICellData> = {};
     this.columns.forEach((col, c) => {
-      const style = styles && Object.hasOwn(styles, col.info.name) ? styles[col.info.name] : null;
-      cells[c] = { ...this.cellFor(col, row[c] ?? null), s: style };
+      const personal = styles && Object.hasOwn(styles, col.info.name) ? styles[col.info.name] : null;
+      cells[c] = { ...this.cellFor(col, row[c] ?? null), s: this.cellStyle(col, personal) };
     });
     return cells;
   }
 
+  /** The column format with the user's own formatting of the cell on top. */
+  private cellStyle(col: Column, personal: IStyleData | null): IStyleData | null {
+    if (!personal) return Object.keys(col.base).length ? col.base : null;
+    return { ...col.base, ...personal };
+  }
+
+  /** The user's own part of a cell style: what differs from the column format. */
+  private personalStyle(col: Column, style: IStyleData | null | undefined): IStyleData | null {
+    if (!style) return null;
+    const base = col.base as Record<string, unknown>;
+    const own = Object.fromEntries(
+      Object.entries(style).filter(([key, value]) => value !== null && value !== undefined && !sameValue(value, base[key])),
+    );
+    return Object.keys(own).length ? (own as IStyleData) : null;
+  }
+
   private cellFor(col: Column, text: Text): ICellData {
     if (text === null || text === '') return { v: null };
-    if (col.numeric && isSafeNumber(text)) return { v: Number(text), t: 2 };
+    if (col.numeric && !col.exact && isSafeNumber(text)) return { v: Number(text), t: 2 };
     return { v: text, t: 1 };
   }
 
@@ -733,13 +788,26 @@ export class DbSheetController {
     this.setRowCount(Math.min(last + 1 + NEW_ROWS_BUFFER, this.total + MAX_CHANGES));
   }
 
+  /** Empty cells that carry the column formats, so values typed into new rows keep them. */
+  private blankCells(from: number, to: number): CellMatrix {
+    const formatted = this.columns.flatMap((col, c) => (Object.keys(col.base).length ? [[c, col.base] as const] : []));
+    const cells: CellMatrix = {};
+    if (!formatted.length) return cells;
+    for (let r = from; r < to; r += 1) {
+      cells[r] = Object.fromEntries(formatted.map(([c, base]) => [c, { s: base }]));
+    }
+    return cells;
+  }
+
   /** Grow the sheet; Univer clips validation ranges to the sheet size, so stretch them too. */
   private setRowCount(count: number): void {
     if (count <= this.rowCount) return;
+    const previous = this.rowCount;
     this.rowCount = count;
     this.internal = true;
     try {
       this.api.syncExecuteCommand(SET_ROW_COUNT, { unitId: this.unitId, subUnitId: SHEET_ID, rowCount: count });
+      this.writeCells(this.blankCells(previous, count));
       const sheet = this.sheet();
       for (const rule of sheet?.getDataValidations() ?? []) {
         // Rules are created per column with uid `dv-<column>` (see build()).
@@ -756,8 +824,7 @@ export class DbSheetController {
     if (!column || r >= this.rowCount) return;
     const range = this.sheet()?.getRange(r, c);
     if (!range) return;
-    const style = range.getCellStyleData('cell');
-    const format = style && Object.keys(style).length ? style : null;
+    const format = this.personalStyle(column, range.getCellStyleData('cell'));
     const row = this.original.get(r);
     if (row && this.options.meta.primary_key.length) {
       this.formats.set(this.keyOf(row), column.info.name, format);
@@ -789,17 +856,20 @@ export class DbSheetController {
       if (this.deleted.has(r) || this.added.has(r) || this.edits.has(r)) this.markedRows.add(r);
       else this.markedRows.delete(r);
     }
-    this.sheet()?.customizeRowHeader({
-      rowsCfg: Object.fromEntries([...this.markedRows].map((r) => {
-        const [prefix, color] = this.deleted.has(r) ? ['×', '#F87171'] :
-          this.added.has(r) ? ['+', '#34D399'] : ['•', '#FBBF24'];
-        return [r, { text: `${prefix} ${r + 1}`, fontColor: color }];
-      })),
-    });
+    this.sheet()?.customizeRowHeader({ rowsCfg: this.rowMarks() });
+  }
+
+  private rowMarks(): Record<number, { text: string; fontColor: string }> {
+    return Object.fromEntries([...this.markedRows].map((r) => {
+      const [prefix, color] = this.deleted.has(r) ? ['×', '#F87171'] :
+        this.added.has(r) ? ['+', '#34D399'] : ['•', '#FBBF24'];
+      return [r, { text: `${prefix} ${r + 1}`, fontColor: color }];
+    }));
   }
 
   private writeCells(cellValue: Record<number, Record<number, ICellData>>, overrideStyle = false): void {
     if (!Object.keys(cellValue).length) return;
+    const nested = this.internal;
     this.internal = true;
     try {
       this.api.syncExecuteCommand(SET_RANGE_VALUES, {
@@ -809,7 +879,7 @@ export class DbSheetController {
         isOverrideStyle: overrideStyle,
       });
     } finally {
-      this.internal = false;
+      this.internal = nested;
     }
   }
 
@@ -1032,7 +1102,7 @@ export class DbSheetController {
     if (r !== undefined) void this.scrollToRow(r);
     const message = detail.sqlstate === '23505'
       ? 'Значение уже есть в таблице или повторяется в этой вставке (ограничение уникальности).'
-      : detail.message ?? error.message;
+      : error.message; // already localized by the API client
     this.notice(
       `Ничего не сохранено${r !== undefined ? `: строка ${r + 1}` : ''} — ${message}`,
       'error',

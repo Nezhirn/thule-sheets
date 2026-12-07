@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { ChevronDown, Home, Save, Star, UserRound, UsersRound } from 'lucide-react';
+import { ChevronDown, Home, Save, Star, UsersRound } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 
@@ -8,6 +8,7 @@ import { api, ApiError, type SaveConflict } from '../api/client';
 import {
   Button,
   Dialog,
+  ErrorState,
   Field,
   Input,
   Menu,
@@ -17,6 +18,7 @@ import {
   MenuTrigger,
   Spinner,
   Tooltip,
+  useConfirm,
   useToast,
 } from '../components/ui';
 import { commands, EMPTY_SELECTION, readSelection, type SelectionState } from '../editor/actions';
@@ -31,12 +33,15 @@ import { bootUniver, createWorkbook, type FUniver, type UniverHandle } from '../
 import { useAuth } from '../lib/auth';
 import { downloadBlob } from '../lib/download';
 import { formatDateTime, formatWhen } from '../lib/format';
+import { hasRole, useWorkspaceRole } from '../lib/roles';
 import { useSaveShortcut, useUnsavedGuard } from '../lib/unsaved';
 
 export function WorkbookPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const toast = useToast();
+  const confirm = useConfirm();
+  const workspaceRole = useWorkspaceRole();
   const { user } = useAuth();
   const queryClient = useQueryClient();
 
@@ -76,8 +81,11 @@ export function WorkbookPage() {
   const [favorite, setFavorite] = useState<boolean | null>(null);
   useEffect(() => setFavorite(null), [id]);
   const [rebuilding, setRebuilding] = useState(false);
+  const [creating, setCreating] = useState(false);
 
   const readOnly = role === 'viewer';
+  // Creating and deleting workbooks is checked against the workspace, not this workbook's share.
+  const canManageWorkspace = hasRole(workspaceRole(detail.data?.workspace_id), 'editor');
 
   const refreshUi = useCallback((api: FUniver) => {
     const workbook = api.getActiveWorkbook();
@@ -137,8 +145,7 @@ export function WorkbookPage() {
       subscriptions.forEach((s) => s.dispose());
       stopTracking();
       setUniver(null);
-      // Univer schedules work after dispose in StrictMode remounts; defer the teardown.
-      window.setTimeout(() => h.dispose(), 0);
+      h.dispose();
       handle.current = null;
     };
   }, [detail.data, refreshUi]);
@@ -271,25 +278,46 @@ export function WorkbookPage() {
   }
 
   async function remove() {
-    if (!window.confirm(`Удалить таблицу «${title}»? Это действие необратимо.`)) return;
-    await api.deleteWorkbook(id);
+    const deleted = await confirm({
+      title: 'Удалить таблицу?',
+      description: `«${title}» и все её версии будут удалены. Это действие необратимо.`,
+      action: () => api.deleteWorkbook(id),
+    });
+    if (!deleted) return;
+    // Nothing is left to save: let the unsaved-changes guard pass.
+    setDirty(false);
     void queryClient.invalidateQueries({ queryKey: ['workbooks'] });
+    toast(`Таблица «${title}» удалена`, 'success');
     navigate('/');
   }
 
   async function newWorkbook() {
     const workspaceId = detail.data?.workspace_id;
-    if (!workspaceId) return;
-    const wb = await api.createWorkbook(workspaceId, 'Новая таблица', 'blank');
-    navigate(`/book/${wb.id}`);
+    if (!workspaceId || creating) return;
+    setCreating(true);
+    try {
+      const wb = await api.createWorkbook(workspaceId, 'Новая таблица', 'blank');
+      void queryClient.invalidateQueries({ queryKey: ['workbooks'] });
+      navigate(`/book/${wb.id}`);
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    } finally {
+      setCreating(false);
+    }
   }
 
   // ------------------------------------------------------------ render
   if (detail.isError) {
+    const missing = detail.error instanceof ApiError && [403, 404].includes(detail.error.status);
     return (
-      <main className="window relative z-10 flex flex-1 flex-col items-center justify-center gap-3">
-        <p className="text-fg-muted">Таблица не найдена или нет доступа.</p>
-        <Button onClick={() => navigate('/')}>На главную</Button>
+      <main className="window relative z-10 flex flex-1 flex-col">
+        <ErrorState
+          title={missing ? 'Таблица не найдена или нет доступа' : 'Не удалось открыть таблицу'}
+          error={missing ? 'Возможно, её удалили или у вас больше нет к ней доступа.' : detail.error}
+          onRetry={missing ? undefined : () => void detail.refetch()}
+          retrying={detail.isFetching}
+          action={<Button onClick={() => navigate('/')}>На главную</Button>}
+        />
       </main>
     );
   }
@@ -299,9 +327,10 @@ export function WorkbookPage() {
   return (
     <main className="window relative z-10 flex min-w-0 flex-1 flex-col gap-2 overflow-hidden p-2">
       {/* Header */}
-      <header className="flex items-start gap-4 px-3 pt-2">
-        <div className="min-w-0 flex-1">
-          <nav className="flex items-center gap-2 text-[14px] text-fg-muted">
+      {/* On short screens the breadcrumb and the title share one row. */}
+      <header className="flex items-start gap-4 px-3 pt-2 short:items-center short:pt-1">
+        <div className="min-w-0 flex-1 short:flex short:items-center short:gap-2">
+          <nav className="flex shrink-0 items-center gap-2 text-[14px] text-fg-muted">
             <Link to="/" className="hover:text-fg" aria-label="Главная">
               <Home className="size-4" strokeWidth={1.75} />
             </Link>
@@ -309,13 +338,15 @@ export function WorkbookPage() {
               {detail.data?.workspace_name ?? 'Мои таблицы'}
             </Link>
             <span className="text-fg-subtle">/</span>
-            <span className="truncate text-fg">{title}</span>
+            <span className="truncate text-fg short:hidden">{title}</span>
           </nav>
-          <div className="mt-2 flex items-center gap-3">
+          <div className="mt-2 flex min-w-0 items-center gap-3 short:mt-0">
             <Menu>
               <MenuTrigger asChild>
                 <button className="flex min-w-0 items-center gap-2 rounded-lg text-left">
-                  <h1 className="truncate text-[30px] font-bold leading-tight tracking-tight">{title || ' '}</h1>
+                  <h1 className="truncate text-[30px] font-bold leading-tight tracking-tight short:text-[20px]">
+                    {title || ' '}
+                  </h1>
                   <ChevronDown className="size-5 shrink-0 text-fg-muted" />
                 </button>
               </MenuTrigger>
@@ -334,7 +365,7 @@ export function WorkbookPage() {
                 </MenuItem>
                 <MenuItem onSelect={() => setDialog('versions')}>История версий</MenuItem>
                 <MenuSeparator />
-                <MenuItem danger disabled={readOnly} onSelect={() => void remove()}>
+                <MenuItem danger disabled={!canManageWorkspace} onSelect={() => void remove()}>
                   Удалить
                 </MenuItem>
               </MenuContent>
@@ -342,7 +373,7 @@ export function WorkbookPage() {
             <SaveStatus readOnly={readOnly} dirty={dirty} saving={saving} saved={saved} loaded={!!univer} />
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-3 pt-6">
+        <div className="flex shrink-0 items-center gap-3 pt-6 short:pt-0">
           {!readOnly && (
             <Tooltip label="Сохранить (Ctrl+S)">
               <Button
@@ -351,30 +382,33 @@ export function WorkbookPage() {
                 loading={saving}
                 disabled={!univer || !dirty}
                 onClick={() => void save()}
-                className={clsx(dirty && 'ring-1 ring-accent/70')}
+                className={clsx('short:h-9', dirty && 'ring-1 ring-accent/70')}
               >
                 Сохранить
               </Button>
             </Tooltip>
           )}
-          <Button variant="primary" size="lg" icon={<UsersRound className="size-[18px]" />} onClick={() => setDialog('share')}>
+          <Button
+            variant="primary"
+            size="lg"
+            className="short:h-9"
+            icon={<UsersRound className="size-[18px]" />}
+            onClick={() => setDialog('share')}
+          >
             Поделиться
           </Button>
-          <span className="flex size-11 items-center justify-center rounded-full bg-raised hairline">
-            <UserRound className="size-5 text-fg-muted" />
-          </span>
         </div>
       </header>
 
       {/* Menu bar + toolbar */}
       <div className="rounded-2xl bg-white/[0.02] hairline">
-        <nav className="flex h-11 items-center gap-1 border-b border-line px-3 text-[15px]">
+        <nav className="flex h-11 items-center gap-1 border-b border-line px-3 text-[15px] short:h-9">
           <TopMenu label="Файл">
             <MenuItem disabled={readOnly || !dirty} onSelect={() => void save()} shortcut="Ctrl+S">
               Сохранить
             </MenuItem>
             <MenuSeparator />
-            <MenuItem disabled={readOnly} onSelect={() => void newWorkbook()}>
+            <MenuItem disabled={!canManageWorkspace || creating} onSelect={() => void newWorkbook()}>
               Новая таблица
             </MenuItem>
             <MenuSeparator />

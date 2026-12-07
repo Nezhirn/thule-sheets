@@ -1,4 +1,4 @@
-import type { IStyleData } from '@univerjs/core';
+import { CellValueType, type IStyleData } from '@univerjs/core';
 
 import type { FUniver } from './univer';
 
@@ -8,6 +8,8 @@ const WRAP = 3;
 const OVERFLOW = 1;
 
 export const FONT_FAMILIES = ['Inter', 'Arial', 'Helvetica', 'Georgia', 'Times New Roman', 'Courier New', 'Verdana'];
+/** Univer's default cell font. */
+export const DEFAULT_FONT = 'Arial';
 export const FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36];
 
 export interface NumberFormatOption {
@@ -74,7 +76,7 @@ export const EMPTY_SELECTION: SelectionState = {
   italic: false,
   underline: false,
   strike: false,
-  fontFamily: 'Inter',
+  fontFamily: DEFAULT_FONT,
   fontSize: 11,
   color: null,
   background: null,
@@ -113,7 +115,8 @@ export function readSelection(api: FUniver): SelectionState {
     italic: style.it === 1,
     underline: style.ul?.s === 1,
     strike: style.st?.s === 1,
-    fontFamily: style.ff ?? 'Inter',
+    // Univer renders cells without a font of their own in Arial (DEFAULT_STYLES).
+    fontFamily: style.ff ?? DEFAULT_FONT,
     fontSize: style.fs ?? 11,
     color: style.cl?.rgb ?? null,
     background: style.bg?.rgb ?? null,
@@ -206,8 +209,30 @@ export function commitInput(api: FUniver, text: string): void {
     target.setFormula(text);
     return;
   }
+  // A text-formatted cell keeps what was typed ("007"), as the cell editor does.
+  let pattern = '';
+  try {
+    pattern = target.getNumberFormat() ?? '';
+  } catch {
+    // numfmt facade is optional
+  }
+  if (pattern === '@') {
+    target.setValue({ v: text, t: CellValueType.STRING });
+    return;
+  }
   const normalized = text.replace(/\s/g, '').replace(',', '.');
-  target.setValue(normalized !== '' && /^-?\d+(\.\d+)?$/.test(normalized) ? Number(normalized) : text);
+  if (normalized === '' || !/^-?\d+(\.\d+)?$/.test(normalized)) {
+    target.setValue(text);
+  } else if (significantDigits(normalized) > 15) {
+    // A double cannot hold it: keep the digits as text, like the cell editor does.
+    target.setValue({ v: normalized, t: CellValueType.FORCE_STRING });
+  } else {
+    target.setValue(Number(normalized));
+  }
+}
+
+function significantDigits(number: string): number {
+  return number.replace(/^-/, '').replace('.', '').replace(/^0+/, '').replace(/0+$/, '').length;
 }
 
 /** Parse "Sheet!A1:B5" (sheet optional, quotes allowed) and return raw values. */

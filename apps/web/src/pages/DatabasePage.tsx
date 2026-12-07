@@ -4,36 +4,42 @@ import { useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 
 import { api, type DbConnection } from '../api/client';
-import { Button, Spinner, useToast } from '../components/ui';
+import { Button, ErrorState, Spinner, useConfirm, useToast } from '../components/ui';
 import { ConnectionDialog } from '../db/ConnectionDialog';
 import { SqlConsole } from '../db/SqlConsole';
 import { DbSheet } from '../db/DbSheet';
+import { hasRole, useWorkspaceRole } from '../lib/roles';
 
 export function DatabasePage() {
   const { connectionId, schema, table } = useParams();
   const [search, setSearch] = useSearchParams();
   const navigate = useNavigate();
   const toast = useToast();
+  const confirm = useConfirm();
   const queryClient = useQueryClient();
+  const workspaceRole = useWorkspaceRole();
   const connections = useQuery({ queryKey: ['connections'], queryFn: () => api.connections() });
   const [editing, setEditing] = useState<DbConnection | null>(null);
   const creating = search.get('new') === '1';
   const isSql = search.get('view') === 'sql';
   const connection = connections.data?.find((c) => c.id === connectionId);
+  // Changing or deleting a saved connection needs the owner role in its workspace.
+  const canManage = !!connection && hasRole(workspaceRole(connection.workspace_id), 'owner');
 
   async function refresh() {
     await queryClient.invalidateQueries({ queryKey: ['connections'] });
   }
 
   async function remove(target: DbConnection) {
-    if (!window.confirm(`Удалить подключение «${target.name}»? Данные в базе не изменятся.`)) return;
-    try {
-      await api.deleteConnection(target.id);
-      await refresh();
-      navigate('/db');
-    } catch (error) {
-      toast((error as Error).message, 'error');
-    }
+    const deleted = await confirm({
+      title: 'Удалить подключение?',
+      description: `Подключение «${target.name}» будет удалено из Thule Sheets. Данные в базе не изменятся.`,
+      action: () => api.deleteConnection(target.id),
+    });
+    if (!deleted) return;
+    toast(`Подключение «${target.name}» удалено`, 'success');
+    navigate('/db');
+    await refresh();
   }
 
   return (
@@ -43,6 +49,13 @@ export function DatabasePage() {
           <div className="flex flex-1 items-center justify-center">
             <Spinner className="size-6" />
           </div>
+        ) : connections.isError && !connections.data ? (
+          <ErrorState
+            title="Не удалось загрузить подключения"
+            error={connections.error}
+            onRetry={() => void connections.refetch()}
+            retrying={connections.isFetching}
+          />
         ) : connection ? (
           <>
             <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line px-4">
@@ -65,12 +78,16 @@ export function DatabasePage() {
                 >
                   SQL-консоль
                 </Button>
-                <Button size="sm" variant="ghost" icon={<Pencil className="size-4" />} onClick={() => setEditing(connection)}>
-                  Изменить
-                </Button>
-                <Button size="sm" variant="ghost" icon={<Trash2 className="size-4" />} onClick={() => void remove(connection)}>
-                  Удалить
-                </Button>
+                {canManage && (
+                  <>
+                    <Button size="sm" variant="ghost" icon={<Pencil className="size-4" />} onClick={() => setEditing(connection)}>
+                      Изменить
+                    </Button>
+                    <Button size="sm" variant="ghost" icon={<Trash2 className="size-4" />} onClick={() => void remove(connection)}>
+                      Удалить
+                    </Button>
+                  </>
+                )}
               </div>
             </header>
             {isSql ? (
@@ -81,6 +98,11 @@ export function DatabasePage() {
               <EmptyState text="Выберите таблицу слева или откройте SQL-консоль." />
             )}
           </>
+        ) : connectionId ? (
+          <EmptyState
+            text="Подключение не найдено: возможно, его удалили или у вас больше нет к нему доступа."
+            action={<Button onClick={() => navigate('/db')}>К подключениям</Button>}
+          />
         ) : (
           <EmptyState
             text={

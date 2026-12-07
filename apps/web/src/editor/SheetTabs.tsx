@@ -3,7 +3,7 @@ import { Copy, List, Minus, Pencil, Plus, Trash2 } from 'lucide-react';
 import { ContextMenu } from 'radix-ui';
 import { useState } from 'react';
 
-import { IconButton, Menu, MenuContent, MenuItem, MenuTrigger } from '../components/ui';
+import { IconButton, Menu, MenuContent, MenuItem, MenuTrigger, useConfirm } from '../components/ui';
 import type { FUniver } from './univer';
 
 export interface SheetInfo {
@@ -26,6 +26,7 @@ export function SheetTabs({
   zoom: number;
   onZoom: (value: number) => void;
 }) {
+  const confirm = useConfirm();
   const [renaming, setRenaming] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
 
@@ -53,11 +54,17 @@ export function SheetTabs({
     setRenaming(null);
   }
 
-  function remove(id: string) {
+  async function remove(id: string) {
     const sheet = sheetById(id);
     if (!sheet || !workbook || sheets.length < 2) return;
-    if (!window.confirm(`Удалить лист «${sheet.getSheetName()}»?`)) return;
-    workbook.deleteSheet(sheet);
+    const confirmed = await confirm({
+      title: 'Удалить лист?',
+      description: `Лист «${sheet.getSheetName()}» и все его данные будут удалены.`,
+    });
+    // The sheet may have been deleted or the workbook rebuilt while the dialog was open.
+    const current = api?.getActiveWorkbook();
+    const target = current?.getSheetBySheetId(id);
+    if (confirmed && current && target && current.getSheets().length > 1) current.deleteSheet(target);
   }
 
   function duplicate(id: string) {
@@ -66,7 +73,7 @@ export function SheetTabs({
   }
 
   return (
-    <div className="flex h-12 shrink-0 items-center gap-1 border-t border-line px-3">
+    <div className="flex h-12 shrink-0 items-center gap-1 border-t border-line px-3 short:h-10">
       <IconButton label="Добавить лист" disabled={readOnly || !api} onClick={add}>
         <Plus className="size-[17px]" />
       </IconButton>
@@ -125,7 +132,7 @@ export function SheetTabs({
                   {[
                     { label: 'Переименовать', icon: Pencil, action: () => (setRenaming(sheet.id), setDraft(sheet.name)) },
                     { label: 'Дублировать', icon: Copy, action: () => duplicate(sheet.id) },
-                    { label: 'Удалить', icon: Trash2, action: () => remove(sheet.id), danger: true },
+                    { label: 'Удалить', icon: Trash2, action: () => void remove(sheet.id), danger: true },
                   ].map(({ label, icon: Icon, action, danger }) => (
                     <ContextMenu.Item
                       key={label}
@@ -145,9 +152,6 @@ export function SheetTabs({
             </ContextMenu.Root>
           ),
         )}
-        <IconButton label="Новый лист" disabled={readOnly || !api} onClick={add}>
-          <Plus className="size-[17px]" />
-        </IconButton>
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-1 text-[14px]">

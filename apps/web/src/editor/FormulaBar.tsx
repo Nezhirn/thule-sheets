@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { commitInput, type SelectionState } from './actions';
 import { revealCell, type Worksheet } from './sheetCapacity';
-import type { FUniver } from './univer';
+import { focusSheet, type FUniver } from './univer';
 
 export function FormulaBar({
   api,
@@ -51,6 +51,8 @@ export function FormulaBar({
     sheet.getRange(ref).activate();
     // activate() selects without scrolling; bring the target into view.
     void revealCell(api, sheet, range.startRow, range.startColumn);
+    // Typing right after the jump goes into the target cell, as in other spreadsheets.
+    focusSheet();
   }
 
   return (

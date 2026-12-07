@@ -8,6 +8,7 @@ import { useNavigate } from 'react-router';
 
 import { api, type QueryResult } from '../api/client';
 import { Button, useToast } from '../components/ui';
+import { rowsWord } from '../lib/format';
 import { gridTheme } from './grid';
 
 function resultToSnapshot(result: QueryResult, title: string): Record<string, unknown> {
@@ -136,7 +137,8 @@ export function SqlConsole({ connectionId, workspaceId }: { connectionId: string
           <span className="text-[12px] text-fg-subtle">Ctrl+Enter · только чтение</span>
           {result && (
             <span className="text-[12px] text-fg-muted">
-              {result.rows.length} строк{result.truncated ? ' (обрезано)' : ''}
+              {result.rows.length} {rowsWord(result.rows.length)}
+              {result.truncated ? ' (обрезано)' : ''}
               {elapsed !== null && ` · ${Math.round(elapsed)} мс`}
             </span>
           )}

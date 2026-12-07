@@ -151,9 +151,12 @@ export function Sidebar() {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
   const [icon, setIcon] = useState('folder');
+  const [saving, setSaving] = useState(false);
   const [collapsed, toggleCollapsed] = useCollapsed();
 
   async function createWorkspace() {
+    if (!name.trim() || saving) return;
+    setSaving(true);
     try {
       const workspace = await api.createWorkspace(name.trim(), icon);
       await queryClient.invalidateQueries({ queryKey: ['workspaces'] });
@@ -162,6 +165,8 @@ export function Sidebar() {
       navigate(`/w/${workspace.id}`);
     } catch (error) {
       toast((error as Error).message, 'error');
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -288,7 +293,7 @@ export function Sidebar() {
             <Button variant="ghost" onClick={() => setCreating(false)}>
               Отмена
             </Button>
-            <Button variant="primary" disabled={!name.trim()} onClick={() => void createWorkspace()}>
+            <Button variant="primary" loading={saving} disabled={!name.trim()} onClick={() => void createWorkspace()}>
               Создать
             </Button>
           </>
@@ -296,7 +301,14 @@ export function Sidebar() {
       >
         <div className="flex flex-col gap-4">
           <Field label="Название">
-            <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Проекты" />
+            <Input
+              autoFocus
+              value={name}
+              maxLength={120}
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && void createWorkspace()}
+              placeholder="Проекты"
+            />
           </Field>
           <WorkspaceIconSelect value={icon} onChange={setIcon} />
         </div>

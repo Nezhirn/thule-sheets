@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import clsx from 'clsx';
 import {
   FileSpreadsheet,
@@ -12,13 +12,14 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 
 import { api, type WorkbookItem, type Workspace } from '../api/client';
 import {
   Button,
   Dialog,
+  ErrorState,
   Field,
   Input,
   Menu,
@@ -27,10 +28,12 @@ import {
   MenuSeparator,
   MenuTrigger,
   Spinner,
+  useConfirm,
   useToast,
 } from '../components/ui';
 import { WorkspaceIconSelect } from '../components/WorkspaceIconSelect';
 import { formatWhen } from '../lib/format';
+import { hasRole, useWorkspaceRole } from '../lib/roles';
 
 type View = 'all' | 'recent' | 'favorites' | 'shared';
 
@@ -45,6 +48,7 @@ export function HomePage({ view = 'all' }: { view?: View }) {
   const { workspaceId } = useParams();
   const navigate = useNavigate();
   const toast = useToast();
+  const confirm = useConfirm();
   const queryClient = useQueryClient();
   const fileInput = useRef<HTMLInputElement>(null);
   const [q, setQ] = useState('');
@@ -52,16 +56,20 @@ export function HomePage({ view = 'all' }: { view?: View }) {
   const [newTitle, setNewTitle] = useState('');
   const [workspaceIcon, setWorkspaceIcon] = useState('folder');
   const [busy, setBusy] = useState(false);
+  const [renameBusy, setRenameBusy] = useState(false);
+  const search = useDebounced(q.trim(), 250);
+  const workspaceRole = useWorkspaceRole();
 
   const workspaces = useQuery({ queryKey: ['workspaces'], queryFn: api.workspaces });
   const workspace = workspaces.data?.find((w) => w.id === workspaceId);
   const targetWorkspace = workspace ?? (workspaceId ? undefined : workspaces.data?.find((w) => w.role !== 'viewer'));
   const canCreate = !!targetWorkspace && targetWorkspace.role !== 'viewer';
 
-  const listKey = ['workbooks', view, workspaceId ?? null, q];
   const list = useQuery({
-    queryKey: listKey,
-    queryFn: () => api.workbooks({ view, workspace_id: workspaceId, q }),
+    queryKey: ['workbooks', view, workspaceId ?? null, search],
+    queryFn: () => api.workbooks({ view, workspace_id: workspaceId, q: search }),
+    // Typing in the search box keeps the current cards on screen until the new list arrives.
+    placeholderData: keepPreviousData,
   });
 
   const heading = workspace ? workspace.name : TITLES[view].title;
@@ -104,22 +112,28 @@ export function HomePage({ view = 'all' }: { view?: View }) {
   }
 
   async function toggleFavorite(item: WorkbookItem) {
-    await api.setFavorite(item.id, !item.favorite);
-    await refreshList();
-  }
-
-  async function remove(item: WorkbookItem) {
-    if (!window.confirm(`Удалить таблицу «${item.title}»? Это действие необратимо.`)) return;
     try {
-      await api.deleteWorkbook(item.id);
+      await api.setFavorite(item.id, !item.favorite);
       await refreshList();
     } catch (error) {
       toast((error as Error).message, 'error');
     }
   }
 
+  async function remove(item: WorkbookItem) {
+    const deleted = await confirm({
+      title: 'Удалить таблицу?',
+      description: `«${item.title}» и все её версии будут удалены. Это действие необратимо.`,
+      action: () => api.deleteWorkbook(item.id),
+    });
+    if (!deleted) return;
+    toast(`Таблица «${item.title}» удалена`, 'success');
+    await refreshList();
+  }
+
   async function rename() {
-    if (!renaming || !newTitle.trim()) return;
+    if (!renaming || !newTitle.trim() || renameBusy) return;
+    setRenameBusy(true);
     try {
       if (renaming.workspace) {
         await api.updateWorkspace(renaming.id, newTitle.trim(), workspaceIcon);
@@ -131,22 +145,24 @@ export function HomePage({ view = 'all' }: { view?: View }) {
       await refreshList();
     } catch (error) {
       toast((error as Error).message, 'error');
+    } finally {
+      setRenameBusy(false);
     }
   }
 
   async function removeWorkspace(space: Workspace) {
-    if (!window.confirm(`Удалить «${space.name}», его таблицы и сохранённые подключения? Это действие необратимо.`)) return;
-    try {
-      await api.deleteWorkspace(space.id);
-      navigate('/', { replace: true });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['workspaces'] }),
-        queryClient.invalidateQueries({ queryKey: ['connections'] }),
-        refreshList(),
-      ]);
-    } catch (error) {
-      toast((error as Error).message, 'error');
-    }
+    const deleted = await confirm({
+      title: 'Удалить рабочее пространство?',
+      description: `«${space.name}», все его таблицы и сохранённые подключения будут удалены. Это действие необратимо.`,
+      action: () => api.deleteWorkspace(space.id),
+    });
+    if (!deleted) return;
+    navigate('/', { replace: true });
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['workspaces'] }),
+      queryClient.invalidateQueries({ queryKey: ['connections'] }),
+      refreshList(),
+    ]);
   }
 
   return (
@@ -220,12 +236,22 @@ export function HomePage({ view = 'all' }: { view?: View }) {
           <div className="flex h-40 items-center justify-center">
             <Spinner />
           </div>
+        ) : list.isError && !list.data ? (
+          <ErrorState
+            title="Не удалось загрузить таблицы"
+            error={list.error}
+            onRetry={() => void list.refetch()}
+            retrying={list.isFetching}
+          />
         ) : list.data?.length ? (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] gap-4">
             {list.data.map((item) => (
               <article
                 key={item.id}
-                onClick={() => navigate(`/book/${item.id}`)}
+                onClick={(e) => {
+                  // Clicks in the card's menu bubble here through the React portal: ignore them.
+                  if (e.currentTarget.contains(e.target as Node)) navigate(`/book/${item.id}`);
+                }}
                 className="group cursor-default overflow-hidden rounded-2xl bg-panel-2 hairline transition hover:-translate-y-0.5 hover:border-line-strong hover:shadow-[0_18px_40px_-20px_rgba(0,0,0,0.8)]"
               >
                 <div className="relative h-28 overflow-hidden bg-gradient-to-br from-[#1c1830] to-[#121218]">
@@ -279,7 +305,8 @@ export function HomePage({ view = 'all' }: { view?: View }) {
                       <MenuSeparator />
                       <MenuItem
                         danger
-                        disabled={item.role === 'viewer'}
+                        // Deleting is checked against the workspace, not the workbook's share.
+                        disabled={!hasRole(workspaceRole(item.workspace_id), 'editor')}
                         icon={<Trash2 className="size-4" />}
                         onSelect={() => void remove(item)}
                       >
@@ -295,7 +322,7 @@ export function HomePage({ view = 'all' }: { view?: View }) {
           <div className="flex h-64 flex-col items-center justify-center gap-3 text-center">
             <FileSpreadsheet className="size-10 text-fg-subtle" strokeWidth={1.25} />
             <p className="max-w-sm text-[14px] text-fg-muted">
-              {q ? 'Ничего не найдено.' : emptyDescription}
+              {search ? 'Ничего не найдено.' : emptyDescription}
             </p>
           </div>
         )}
@@ -310,7 +337,7 @@ export function HomePage({ view = 'all' }: { view?: View }) {
             <Button variant="ghost" onClick={() => setRenaming(null)}>
               Отмена
             </Button>
-            <Button variant="primary" disabled={!newTitle.trim()} onClick={() => void rename()}>
+            <Button variant="primary" loading={renameBusy} disabled={!newTitle.trim()} onClick={() => void rename()}>
               Сохранить
             </Button>
           </>
@@ -331,6 +358,15 @@ export function HomePage({ view = 'all' }: { view?: View }) {
       </Dialog>
     </main>
   );
+}
+
+function useDebounced<T>(value: T, ms: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(value), ms);
+    return () => window.clearTimeout(timer);
+  }, [value, ms]);
+  return debounced;
 }
 
 function SheetPreview() {

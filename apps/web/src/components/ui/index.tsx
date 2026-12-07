@@ -1,12 +1,13 @@
 import clsx from 'clsx';
-import { Loader2, X } from 'lucide-react';
+import { Loader2, RotateCw, TriangleAlert, X } from 'lucide-react';
 import { Dialog as RDialog, DropdownMenu, Tooltip as RTooltip } from 'radix-ui';
 import {
   createContext,
   forwardRef,
   useCallback,
   useContext,
-  useMemo,
+  useEffect,
+  useRef,
   useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
@@ -167,10 +168,11 @@ export function Dialog({
   onOpenChange: (open: boolean) => void;
   title: string;
   description?: ReactNode;
-  children: ReactNode;
+  children?: ReactNode;
   footer?: ReactNode;
   width?: number;
 }) {
+  const hasBody = children !== undefined && children !== null && children !== false;
   return (
     <RDialog.Root open={open} onOpenChange={onOpenChange}>
       <RDialog.Portal>
@@ -179,7 +181,7 @@ export function Dialog({
           style={{ width }}
           className="window fixed left-1/2 top-[14vh] z-50 max-h-[76vh] max-w-[calc(100vw-32px)] -translate-x-1/2 overflow-hidden outline-none"
         >
-          <div className="flex items-start justify-between gap-4 px-6 pt-5">
+          <div className={clsx('flex items-start justify-between gap-4 px-6 pt-5', !hasBody && 'pb-5')}>
             <div>
               <RDialog.Title className="text-[15px] font-semibold">{title}</RDialog.Title>
               {description ? (
@@ -192,7 +194,7 @@ export function Dialog({
               <X className="size-4" />
             </RDialog.Close>
           </div>
-          <div className="max-h-[calc(76vh-130px)] overflow-auto px-6 py-4">{children}</div>
+          {hasBody && <div className="max-h-[calc(76vh-130px)] overflow-auto px-6 py-4">{children}</div>}
           {footer && <div className="flex justify-end gap-2 border-t border-line px-6 py-3.5">{footer}</div>}
         </RDialog.Content>
       </RDialog.Portal>
@@ -284,6 +286,42 @@ export function Avatar({ name, color, size = 28 }: { name: string; color?: strin
   );
 }
 
+// ---------------------------------------------------------------- error state
+
+/** A failed load: says what failed and offers to try again, instead of an empty screen. */
+export function ErrorState({
+  title,
+  error,
+  onRetry,
+  retrying,
+  action,
+}: {
+  title: string;
+  error?: unknown;
+  onRetry?: () => void;
+  retrying?: boolean;
+  action?: ReactNode;
+}) {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : null;
+  return (
+    <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+      <div className="flex size-11 items-center justify-center rounded-2xl bg-bad/10 text-bad">
+        <TriangleAlert className="size-5" strokeWidth={1.75} />
+      </div>
+      <p className="text-[15px] font-medium">{title}</p>
+      {message && <p className="max-w-md text-[13px] text-fg-muted">{message}</p>}
+      <div className="mt-1 flex gap-2">
+        {onRetry && (
+          <Button icon={<RotateCw className="size-4" />} loading={retrying} onClick={onRetry}>
+            Повторить
+          </Button>
+        )}
+        {action}
+      </div>
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------- toasts
 
 interface Toast {
@@ -292,31 +330,84 @@ interface Toast {
   tone: 'info' | 'error' | 'success';
 }
 
+/** Errors stay long enough to be read in full; hovering a toast keeps it on screen. */
+const TOAST_MS: Record<Toast['tone'], number> = { info: 4500, success: 4500, error: 12000 };
+const MAX_TOASTS = 4;
+
 const ToastContext = createContext<(text: string, tone?: Toast['tone']) => void>(() => undefined);
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const push = useCallback((text: string, tone: Toast['tone'] = 'info') => {
-    const id = Date.now() + Math.random();
-    setToasts((list) => [...list.slice(-3), { id, text, tone }]);
-    window.setTimeout(() => setToasts((list) => list.filter((t) => t.id !== id)), 4500);
+  const list = useRef<Toast[]>([]);
+  const timers = useRef(new Map<number, number>());
+  const nextId = useRef(1);
+
+  const update = useCallback((next: Toast[]) => {
+    for (const [id, timer] of timers.current) {
+      if (!next.some((t) => t.id === id)) {
+        window.clearTimeout(timer);
+        timers.current.delete(id);
+      }
+    }
+    list.current = next;
+    setToasts(next);
   }, []);
-  const value = useMemo(() => push, [push]);
+  const dismiss = useCallback((id: number) => update(list.current.filter((t) => t.id !== id)), [update]);
+  const pause = useCallback((id: number) => {
+    window.clearTimeout(timers.current.get(id));
+    timers.current.delete(id);
+  }, []);
+  const schedule = useCallback(
+    (toast: Toast) => {
+      pause(toast.id);
+      timers.current.set(toast.id, window.setTimeout(() => dismiss(toast.id), TOAST_MS[toast.tone]));
+    },
+    [dismiss, pause],
+  );
+  const push = useCallback(
+    (text: string, tone: Toast['tone'] = 'info') => {
+      // The same message again (a retried action failing twice) restarts its timer instead of stacking.
+      const same = list.current.find((t) => t.text === text && t.tone === tone);
+      if (same) {
+        schedule(same);
+        return;
+      }
+      const toast = { id: nextId.current++, text, tone };
+      update([...list.current.slice(-(MAX_TOASTS - 1)), toast]);
+      schedule(toast);
+    },
+    [schedule, update],
+  );
+  useEffect(() => {
+    const pending = timers.current;
+    return () => pending.forEach((timer) => window.clearTimeout(timer));
+  }, []);
+
   return (
-    <ToastContext.Provider value={value}>
+    <ToastContext.Provider value={push}>
       {children}
       <div className="pointer-events-none fixed bottom-5 right-5 z-[60] flex flex-col gap-2">
         {toasts.map((toast) => (
           <div
             key={toast.id}
-            role="status"
+            role={toast.tone === 'error' ? 'alert' : 'status'}
+            onMouseEnter={() => pause(toast.id)}
+            onMouseLeave={() => schedule(toast)}
             className={clsx(
-              'glass pointer-events-auto max-w-sm rounded-xl px-4 py-3 text-[13px] shadow-2xl hairline',
+              'glass pointer-events-auto flex max-w-sm items-start gap-2 rounded-xl py-3 pl-4 pr-2 text-[13px] shadow-2xl hairline',
               toast.tone === 'error' && 'text-bad',
               toast.tone === 'success' && 'text-ok',
             )}
           >
-            {toast.text}
+            <span className="min-w-0 flex-1 break-words">{toast.text}</span>
+            <button
+              type="button"
+              aria-label="Закрыть уведомление"
+              onClick={() => dismiss(toast.id)}
+              className="-my-0.5 shrink-0 rounded-md p-0.5 text-fg-subtle hover:bg-hover hover:text-fg"
+            >
+              <X className="size-3.5" />
+            </button>
           </div>
         ))}
       </div>
@@ -326,4 +417,103 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
 export function useToast() {
   return useContext(ToastContext);
+}
+
+// ---------------------------------------------------------------- confirm
+
+export interface ConfirmOptions {
+  title: string;
+  description?: ReactNode;
+  confirmLabel?: string;
+  /** Red confirm button for destructive actions (the default). */
+  danger?: boolean;
+  /**
+   * Runs on confirm while the dialog shows a spinner. If it throws, the dialog stays open
+   * with the message, so the user can retry or cancel.
+   */
+  action?: () => Promise<unknown>;
+}
+
+const ConfirmContext = createContext<(options: ConfirmOptions) => Promise<boolean>>(() => Promise.resolve(false));
+
+interface ConfirmRequest {
+  options: ConfirmOptions;
+  resolve: (confirmed: boolean) => void;
+}
+
+export function ConfirmProvider({ children }: { children: ReactNode }) {
+  const [request, setRequest] = useState<ConfirmRequest | null>(null);
+  const current = useRef<ConfirmRequest | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const finish = useCallback((confirmed: boolean) => {
+    current.current?.resolve(confirmed);
+    current.current = null;
+    setRequest(null);
+  }, []);
+  const confirm = useCallback(
+    (options: ConfirmOptions) =>
+      new Promise<boolean>((resolve) => {
+        current.current?.resolve(false);
+        current.current = { options, resolve };
+        setError(null);
+        setRequest(current.current);
+      }),
+    [],
+  );
+
+  async function accept() {
+    const action = request?.options.action;
+    if (!action) return finish(true);
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      finish(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const options = request?.options;
+  return (
+    <ConfirmContext.Provider value={confirm}>
+      {children}
+      <Dialog
+        open={request !== null}
+        onOpenChange={(open) => !open && !busy && finish(false)}
+        title={options?.title ?? ''}
+        description={options?.description}
+        width={420}
+        footer={
+          <>
+            <Button variant="ghost" disabled={busy} onClick={() => finish(false)}>
+              Отмена
+            </Button>
+            <Button
+              variant={options?.danger === false ? 'primary' : 'danger'}
+              loading={busy}
+              onClick={() => void accept()}
+            >
+              {options?.confirmLabel ?? 'Удалить'}
+            </Button>
+          </>
+        }
+      >
+        {error && (
+          <p role="alert" className="text-[13px] text-bad">
+            {error}
+          </p>
+        )}
+      </Dialog>
+    </ConfirmContext.Provider>
+  );
+}
+
+/** Promise-based replacement for window.confirm, styled like the rest of the app. */
+export function useConfirm() {
+  return useContext(ConfirmContext);
 }

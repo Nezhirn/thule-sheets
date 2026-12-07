@@ -3,8 +3,8 @@ import { History, Play, RotateCcw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 
 import { api, type QueryResult } from '../api/client';
-import { Avatar, Button, Dialog, Field, Input, Select, Spinner, useToast } from '../components/ui';
-import { formatDateTime } from '../lib/format';
+import { Avatar, Button, Dialog, Field, Input, Select, Spinner, useConfirm, useToast } from '../components/ui';
+import { columnsWord, formatDateTime, rowsWord } from '../lib/format';
 import { activeRange } from './actions';
 import type { FUniver } from './univer';
 
@@ -28,7 +28,10 @@ export function ShareDialog({
   const [role, setRole] = useState<'viewer' | 'editor'>('editor');
   const [busy, setBusy] = useState(false);
 
+  const [revoking, setRevoking] = useState<string | null>(null);
+
   async function invite() {
+    if (!email.trim() || busy) return;
     setBusy(true);
     try {
       await api.share(workbookId, email.trim(), role);
@@ -43,8 +46,16 @@ export function ShareDialog({
   }
 
   async function revoke(userId: string) {
-    await api.unshare(workbookId, userId);
-    await queryClient.invalidateQueries({ queryKey: ['shares', workbookId] });
+    if (revoking) return;
+    setRevoking(userId);
+    try {
+      await api.unshare(workbookId, userId);
+      await queryClient.invalidateQueries({ queryKey: ['shares', workbookId] });
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    } finally {
+      setRevoking(null);
+    }
   }
 
   return (
@@ -56,7 +67,7 @@ export function ShareDialog({
             type="email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && email && void invite()}
+            onKeyDown={(e) => e.key === 'Enter' && void invite()}
           />
           <Select value={role} onChange={(e) => setRole(e.target.value as 'viewer' | 'editor')} className="w-36">
             <option value="editor">Редактор</option>
@@ -70,6 +81,14 @@ export function ShareDialog({
       <div className="text-[12px] font-medium uppercase tracking-wider text-fg-subtle">Есть доступ</div>
       <ul className="mt-2 flex flex-col">
         {shares.isLoading && <Spinner className="m-4" />}
+        {shares.isError && (
+          <li className="flex items-center gap-3 py-2 text-[13px] text-bad">
+            <span className="flex-1">{(shares.error as Error).message}</span>
+            <Button size="sm" variant="ghost" loading={shares.isFetching} onClick={() => void shares.refetch()}>
+              Повторить
+            </Button>
+          </li>
+        )}
         {shares.data?.map((share) => (
           <li key={`${share.source}-${share.user_id}`} className="flex items-center gap-3 rounded-lg px-1 py-2">
             <Avatar name={share.name} size={30} />
@@ -84,10 +103,11 @@ export function ShareDialog({
             {canManage && share.source === 'share' && (
               <button
                 aria-label="Закрыть доступ"
+                disabled={revoking !== null}
                 onClick={() => void revoke(share.user_id)}
-                className="rounded-md p-1 text-fg-subtle hover:bg-hover hover:text-bad"
+                className="rounded-md p-1 text-fg-subtle hover:bg-hover hover:text-bad disabled:opacity-50"
               >
-                <Trash2 className="size-4" />
+                {revoking === share.user_id ? <Spinner className="size-4" /> : <Trash2 className="size-4" />}
               </button>
             )}
           </li>
@@ -116,6 +136,7 @@ export function VersionsDialog({
   onRestored: () => void;
 }) {
   const toast = useToast();
+  const confirm = useConfirm();
   const queryClient = useQueryClient();
   const versions = useQuery({
     queryKey: ['versions', workbookId],
@@ -123,27 +144,37 @@ export function VersionsDialog({
     enabled: open,
   });
   const [label, setLabel] = useState('');
+  const [saving, setSaving] = useState(false);
 
   async function save() {
-    if (!(await onBeforeCreate())) return;
-    await api.createVersion(workbookId, label.trim() || null);
-    setLabel('');
-    await queryClient.invalidateQueries({ queryKey: ['versions', workbookId] });
-    toast('Версия сохранена', 'success');
+    if (saving) return;
+    setSaving(true);
+    try {
+      if (!(await onBeforeCreate())) return;
+      await api.createVersion(workbookId, label.trim() || null);
+      setLabel('');
+      await queryClient.invalidateQueries({ queryKey: ['versions', workbookId] });
+      toast('Версия сохранена', 'success');
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function restore(id: string) {
-    const message = hasUnsavedChanges
-      ? 'Восстановить эту версию? Несохранённые изменения будут потеряны, последнее сохранённое состояние останется в истории как отдельная версия.'
-      : 'Восстановить эту версию? Текущее состояние сохранится как отдельная версия.';
-    if (!window.confirm(message)) return;
-    try {
-      await api.restoreVersion(workbookId, id);
-      onRestored();
-      onOpenChange(false);
-    } catch (error) {
-      toast((error as Error).message, 'error');
-    }
+    const restored = await confirm({
+      title: 'Восстановить версию?',
+      description: hasUnsavedChanges
+        ? 'Несохранённые изменения будут потеряны. Последнее сохранённое состояние останется в истории отдельной версией.'
+        : 'Текущее состояние сохранится в истории отдельной версией.',
+      confirmLabel: 'Восстановить',
+      danger: hasUnsavedChanges,
+      action: () => api.restoreVersion(workbookId, id),
+    });
+    if (!restored) return;
+    onRestored();
+    onOpenChange(false);
   }
 
   return (
@@ -156,13 +187,27 @@ export function VersionsDialog({
     >
       {canRestore && (
         <div className="mb-4 flex gap-2">
-          <Input placeholder="Название версии" value={label} onChange={(e) => setLabel(e.target.value)} />
-          <Button icon={<History className="size-4" />} onClick={() => void save()}>
+          <Input
+            placeholder="Название версии"
+            value={label}
+            maxLength={200}
+            onChange={(e) => setLabel(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void save()}
+          />
+          <Button icon={<History className="size-4" />} loading={saving} onClick={() => void save()}>
             Сохранить версию
           </Button>
         </div>
       )}
       {versions.isLoading && <Spinner />}
+      {versions.isError && (
+        <div className="flex items-center gap-3 py-2 text-[13px] text-bad">
+          <span className="flex-1">{(versions.error as Error).message}</span>
+          <Button size="sm" variant="ghost" loading={versions.isFetching} onClick={() => void versions.refetch()}>
+            Повторить
+          </Button>
+        </div>
+      )}
       <ul className="flex flex-col gap-1">
         {versions.data?.map((version) => (
           <li key={version.id} className="flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-white/[0.03]">
@@ -281,7 +326,8 @@ export function InsertFromDbDialog({
             </Button>
             {result && (
               <span className="text-[12px] text-fg-muted">
-                {result.rows.length} строк × {result.columns.length} столбцов
+                {result.rows.length} {rowsWord(result.rows.length)} × {result.columns.length}{' '}
+                {columnsWord(result.columns.length)}
                 {result.truncated && ' (результат обрезан)'}
               </span>
             )}

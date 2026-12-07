@@ -153,6 +153,8 @@ export interface RowsRequest {
   limit: number;
   filters: Array<{ column: string; op: FilterOp; value?: string | null }>;
   sort: Array<{ column: string; desc: boolean }>;
+  /** Count the matching rows (default true); later blocks reuse the first block's count. */
+  count?: boolean;
 }
 
 export interface RowsPage {
@@ -212,18 +214,113 @@ const FIELD_LABELS: Record<string, string> = {
   sql: 'SQL',
 };
 
-function errorMessage(status: number, detail: unknown): string {
-  if (typeof detail === 'string') return detail;
+// Server messages are English; the interface is Russian.
+const MESSAGES: Record<string, string> = {
+  'Cannot change your own role': 'Нельзя изменить собственную роль.',
+  'Cannot remove yourself': 'Нельзя удалить себя из пространства.',
+  'Cannot share with yourself': 'Нельзя открыть доступ самому себе.',
+  'Connection is read-only': 'Подключение только для чтения.',
+  'Connection not found': 'Подключение не найдено.',
+  'Database is busy or not responding, try again': 'База данных занята или не отвечает. Повторите попытку.',
+  'Email already registered': 'Этот email уже зарегистрирован.',
+  'File is too large': 'Файл слишком большой.',
+  'File is not a valid XLSX workbook': 'Файл не является книгой Excel (.xlsx).',
+  'Insufficient permissions': 'Недостаточно прав.',
+  'Invalid email or password': 'Неверный email или пароль.',
+  'No changes': 'Нет изменений для сохранения.',
+  'Not authenticated': 'Сессия истекла. Войдите снова.',
+  'Only tables with a primary key can be edited': 'Редактировать можно только таблицы с первичным ключом.',
+  'Personal workspace cannot be shared': 'Личным пространством нельзя поделиться.',
+  'Primary key values cannot be NULL': 'Первичный ключ не может быть пустым.',
+  'Query timed out': 'Запрос выполнялся слишком долго и был прерван.',
+  'Row key must contain exactly the primary key columns': 'Строку не удалось определить по первичному ключу.',
+  'Row was changed or deleted by someone else': 'Строку изменили или удалили, пока вы её редактировали.',
+  'Snapshot cannot be exported': 'Не удалось выгрузить таблицу.',
+  'Snapshot has no sheets': 'В книге нет листов.',
+  'The statement returns no rows; only queries are allowed here': 'Здесь можно выполнять только запросы, которые возвращают строки (SELECT).',
+  'Unsupported CSV encoding': 'Неподдерживаемая кодировка CSV: сохраните файл в UTF-8 или Windows-1251.',
+  'Use .xlsx or .csv': 'Поддерживаются файлы .xlsx и .csv.',
+  'User not found': 'Пользователь с таким email не найден.',
+  'Version not found': 'Версия не найдена.',
+  'Workbook has no worksheets': 'В книге нет листов.',
+  'Workbook not found': 'Таблица не найдена.',
+  'Workspace not found': 'Рабочее пространство не найдено.',
+  'Connections to private network addresses are disabled': 'Подключения к адресам частной сети запрещены.',
+};
+
+const PATTERNS: Array<[RegExp, (m: RegExpExecArray) => string]> = [
+  [/^Unknown column '(.+)'$/, (m) => `Неизвестный столбец «${m[1]}».`],
+  [/^Column '(.+)' is generated and cannot be written$/, (m) => `Столбец «${m[1]}» вычисляемый, его нельзя изменить.`],
+  [/^Filter \w+ on '(.+)' needs a value$/, (m) => `Для фильтра по столбцу «${m[1]}» нужно значение.`],
+  [/^Table (.+) not found$/, (m) => `Таблица ${m[1]} не найдена.`],
+  [/^The database role has no (\w+) privilege on this table$/, (m) => `У роли базы данных нет права ${m[1]} на эту таблицу.`],
+  [/^Cannot resolve host '(.+)'$/, (m) => `Не удалось найти хост «${m[1]}».`],
+  [/^Cannot connect: (.*)$/s, (m) => `Не удалось подключиться к базе данных${m[1] ? `: ${m[1]}` : '.'}`],
+  [/^Too many cells, the limit is (\d+)$/, (m) => `Слишком много ячеек: допускается не больше ${Number(m[1]).toLocaleString('ru-RU')}.`],
+  [/^Workbook is too large, the limit is (\d+) cells$/, (m) => `Книга слишком большая: допускается не больше ${Number(m[1]).toLocaleString('ru-RU')} ячеек.`],
+  [/^Malformed CSV/, () => 'Файл CSV повреждён или содержит слишком длинное поле.'],
+  [/^permission denied/, (m) => `Недостаточно прав в базе данных: ${m.input}`],
+  [/read-only transaction/, () => 'Подключение только для чтения.'],
+];
+
+// PostgreSQL errors of the user's database, by SQLSTATE. The server's own text follows:
+// it names the constraint, column or key.
+const SQLSTATES: Record<string, string> = {
+  '23505': 'Такое значение уже есть',
+  '23503': 'Нет связанной записи в другой таблице',
+  '23502': 'Обязательное поле не заполнено',
+  '23514': 'Значение не проходит проверку',
+  '22001': 'Значение длиннее, чем допускает столбец',
+  '22003': 'Число вне допустимого диапазона',
+  '22P02': 'Неверный формат значения',
+  '22007': 'Неверный формат даты или времени',
+  '22008': 'Дата или время вне допустимого диапазона',
+  '40001': 'Конфликт с другой транзакцией, повторите попытку',
+  '40P01': 'Конфликт с другой транзакцией, повторите попытку',
+  '42601': 'Синтаксическая ошибка в SQL',
+  '42P01': 'Таблица не найдена',
+  '42703': 'Столбец не найден',
+  '42501': 'Недостаточно прав в базе данных',
+  '25006': 'Подключение только для чтения',
+  '57014': 'Запрос прерван по таймауту',
+};
+
+function translate(text: string): string {
+  const exact = MESSAGES[text];
+  if (exact) return exact;
+  for (const [pattern, render] of PATTERNS) {
+    const match = pattern.exec(text);
+    if (match) return render(match);
+  }
+  return text;
+}
+
+export function errorMessage(status: number, detail: unknown): string {
+  if (typeof detail === 'string') {
+    // Not an API answer (a proxy page, a crash): its text means nothing to the user.
+    if (/^\s*</.test(detail) || (status >= 500 && !detail.trim())) {
+      return status >= 502 && status <= 504
+        ? 'Сервер временно недоступен. Повторите попытку через минуту.'
+        : `Ошибка сервера (${status}). Повторите попытку.`;
+    }
+    if (status === 413) return MESSAGES['File is too large'];
+    return translate(detail);
+  }
   if (detail && typeof detail === 'object' && 'message' in detail) {
-    return String((detail as { message: unknown }).message);
+    const { message, sqlstate } = detail as { message: unknown; sqlstate?: string };
+    const summary = sqlstate ? SQLSTATES[sqlstate] : undefined;
+    return summary ? `${summary}. ${String(message)}` : translate(String(message));
   }
   if (Array.isArray(detail) && detail[0]?.loc) {
     // FastAPI validation error: name the offending field instead of showing the raw message.
     const field = detail[0].loc[detail[0].loc.length - 1];
     return `Некорректное значение поля «${FIELD_LABELS[field] ?? field}»`;
   }
-  return `Ошибка ${status}`;
+  return status >= 500 ? `Ошибка сервера (${status}). Повторите попытку.` : `Ошибка ${status}`;
 }
+
+/** Fired when a request is rejected for an expired or missing session. */
+export const UNAUTHORIZED_EVENT = 'thule:unauthorized';
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method, credentials: 'same-origin', headers: {} };
@@ -233,12 +330,18 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     init.body = JSON.stringify(body);
     (init.headers as Record<string, string>)['Content-Type'] = 'application/json';
   }
-  const response = await fetch(`/api${path}`, init);
+  let response: Response;
+  try {
+    response = await fetch(`/api${path}`, init);
+  } catch {
+    throw new ApiError(0, 'Нет связи с сервером. Проверьте подключение к сети и повторите попытку.');
+  }
   if (response.status === 204) return undefined as T;
   const data = response.headers.get('content-type')?.includes('application/json')
     ? await response.json()
     : await response.text();
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     const detail = typeof data === 'object' && data ? (data as { detail?: unknown }).detail : data;
     throw new ApiError(response.status, errorMessage(response.status, detail), detail);
   }

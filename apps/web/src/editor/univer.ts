@@ -35,6 +35,7 @@ const theme = { ...defaultTheme, primary: defaultTheme.purple };
 
 export interface UniverHandle {
   api: FUniver;
+  /** Hides the instance at once and tears it down on the next task. */
   dispose: () => void;
 }
 
@@ -46,6 +47,12 @@ export interface BootOptions {
 }
 
 export function bootUniver(container: HTMLElement, options: BootOptions = {}): UniverHandle {
+  // Each instance renders into its own element. A rebuild (new table metadata, a restored
+  // version) boots the next instance while the previous one is still being torn down, and
+  // that teardown, sharing the element, left the new grid blank.
+  const host = document.createElement('div');
+  host.className = 'univer-instance';
+  container.appendChild(host);
   const { univer, univerAPI } = createUniver({
     locale: LocaleType.RU_RU,
     locales: {
@@ -57,7 +64,7 @@ export function bootUniver(container: HTMLElement, options: BootOptions = {}): U
     darkMode: isInverted(),
     presets: [
       UniverSheetsCorePreset({
-        container,
+        container: host,
         header: false,
         toolbar: false,
         formulaBar: false,
@@ -65,6 +72,11 @@ export function bootUniver(container: HTMLElement, options: BootOptions = {}): U
         contextMenu: options.contextMenu ?? true,
         disableTextFormatMark: options.textFormatMarks === false,
         disableTextFormatAlert: options.textFormatMarks === false,
+        // The green corner and the (!) icon on numeric-looking text come from sheets-ui.
+        sheets: {
+          disableForceStringMark: options.textFormatMarks === false,
+          disableForceStringAlert: options.textFormatMarks === false,
+        },
         formula: {
           // Snapshots carry cached values; force a pass so the dependency graph is built.
           initialFormulaComputing: CalculationMode.FORCED,
@@ -81,10 +93,30 @@ export function bootUniver(container: HTMLElement, options: BootOptions = {}): U
   });
   return {
     api: univerAPI,
-    dispose: () => univer.dispose(),
+    dispose: () => {
+      host.style.display = 'none';
+      // Univer schedules work after dispose in StrictMode remounts; defer the teardown.
+      window.setTimeout(() => {
+        univer.dispose();
+        host.remove();
+      }, 0);
+    },
   };
 }
 
 export function createWorkbook(api: FUniver, snapshot: Record<string, unknown>) {
   return api.createWorkbook(snapshot as unknown as Partial<IWorkbookData>);
+}
+
+/**
+ * Moves keyboard focus to the sheet inside `root`. Univer reads keystrokes from its hidden
+ * cell editor; a disposed instance's host is hidden and skipped.
+ */
+export function focusSheet(root: ParentNode = document): void {
+  const hosts = [...root.querySelectorAll<HTMLElement>('.univer-instance')].filter((host) => host.style.display !== 'none');
+  const host = hosts.at(-1);
+  const editor =
+    host?.querySelector<HTMLElement>('[data-u-comp="editor"][id*="INTERNAL_EDITOR"]') ??
+    host?.querySelector<HTMLElement>('[data-u-comp="editor"]');
+  editor?.focus();
 }
