@@ -24,7 +24,13 @@
 
 **Пространство по умолчанию.** Любое рабочее пространство можно отметить звёздочкой: новые таблицы и импорт будут создаваться в нём.
 
-**PostgreSQL.** Подключение к базе, дерево схем и таблиц, просмотр и редактирование строк с серверной пагинацией, сортировкой и фильтрами, SQL-консоль в режиме только для чтения, вставка результата запроса в лист.
+**Базы данных.** Провайдеры на PostgreSQL и MySQL/MariaDB (MSSQL — экспериментально), плагины для других БД (Oracle и т. п.). Дерево схем и таблиц, просмотр и редактирование строк с серверной пагинацией, сортировкой и фильтрами, SQL-консоль в режиме только для чтения, вставка результата запроса в лист.
+
+Подробности архитектуры и подключения плагинов — в [docs/providers.md](docs/providers.md).
+
+## Модульное ядро
+
+Сервер собран из ядра (`app/kernel`) и заменяемых модулей (`app/modules`): auth, workspaces, workbooks, files, live, connections, install. Любой модуль можно заменить плагином с тем же id через entry point `thule.modules` или `THULE_EXTRA_MODULES`, а также отключить через `THULE_DISABLED_MODULES`. Контракт, порядок загрузки и сервисный контейнер описаны в [docs/architecture.md](docs/architecture.md).
 
 ![Таблица PostgreSQL](docs/screenshots/database.png)
 
@@ -39,10 +45,10 @@
 
 ```bash
 cp .env.example .env    # заполните секреты и пароль PostgreSQL
-docker compose --profile app up -d --build
+docker compose up -d --build
 ```
 
-Приложение откроется на [http://127.0.0.1:8010](http://127.0.0.1:8010); первичная настройка live-режима — на `/install` (нужен `THULE_INSTALL_TOKEN`). Для локального запуска без HTTPS укажите в `.env` `THULE_ENVIRONMENT=dev` и `THULE_COOKIE_SECURE=false`.
+Порт публикуется только в `docker-compose.yml` (`127.0.0.1:8010:8000`); в образе приложение всегда слушает 8000. DSN собирается внутри контейнера из `THULE_DB_HOST/PORT/NAME/USER/PASSWORD` — отдельной `THULE_DATABASE_URL` нет. Приложение откроется на [http://127.0.0.1:8010](http://127.0.0.1:8010); первичная настройка live-режима — на `/install` (нужен `THULE_INSTALL_TOKEN`). Для локального запуска без HTTPS укажите в `.env` `THULE_ENVIRONMENT=dev` и `THULE_COOKIE_SECURE=false`.
 
 Интерактивная документация API — по адресу `/api/docs`.
 

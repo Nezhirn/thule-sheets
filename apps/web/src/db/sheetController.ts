@@ -638,8 +638,9 @@ export class DbSheetController {
           // Univer grows the sheet when content is pasted below the last row. Shrinking
           // would drop rows that are still part of the table view.
           if (!Number.isFinite(next) || next <= this.rowCount) {
+            // Pasting can re-issue the current count; cancelling is enough, a toast here
+            // looks like a failed paste although the values were applied.
             event.cancel = true;
-            this.notice('Уменьшить лист нельзя: строки таблицы подгружаются по мере прокрутки.');
             return;
           }
           return;

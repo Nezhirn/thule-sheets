@@ -1,60 +1,24 @@
 """Connection pools for user-defined PostgreSQL connections."""
 
 import asyncio
-import ipaddress
-import socket
 import ssl
 import uuid
-from dataclasses import dataclass
 
 import asyncpg
 
 from app.config import get_settings
 from app.models import DbConnection
-from app.security import decrypt_secret
+from app.providers.base import (
+    ConnectionConfig,
+    check_host_allowed,
+    config_from_model,
+)
 
-SSL_MODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
-
-
-class ConnectionConfigError(ValueError):
-    pass
-
-
-@dataclass(frozen=True)
-class ConnParams:
-    host: str
-    port: int
-    database: str
-    username: str
-    password: str
-    sslmode: str
-    read_only: bool
+ConnParams = ConnectionConfig
 
 
 def params_from_model(conn: DbConnection) -> ConnParams:
-    return ConnParams(
-        host=conn.host,
-        port=conn.port,
-        database=conn.database,
-        username=conn.username,
-        password=decrypt_secret(conn.password_enc),
-        sslmode=conn.sslmode,
-        read_only=conn.read_only,
-    )
-
-
-async def check_host_allowed(host: str, port: int) -> None:
-    """Block private, loopback and link-local targets unless explicitly allowed (SSRF)."""
-    if get_settings().allow_private_db_hosts:
-        return
-    try:
-        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror as exc:
-        raise ConnectionConfigError(f"Cannot resolve host {host!r}") from exc
-    for info in infos:
-        address = ipaddress.ip_address(info[4][0])
-        if not address.is_global:
-            raise ConnectionConfigError("Connections to private network addresses are disabled")
+    return config_from_model(conn)
 
 
 def _ssl_arg(sslmode: str) -> ssl.SSLContext | str | bool:
