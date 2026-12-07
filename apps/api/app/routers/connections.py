@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.deps import CurrentUser, SessionDep, require_workspace_role
+from app.deps import CurrentUser, SessionDep, require_workspace_role, workspace_role
 from app.models import AuditLog, DbConnection, Role, User, WorkspaceMember
 from app.pg import catalog
 from app.pg.pools import (
@@ -311,7 +311,8 @@ async def get_table(
             info = await catalog.table_info(db, schema, table)
         except Exception as exc:
             raise _db_error(exc) from exc
-    editable = info.editable and not conn.read_only
+    role = await workspace_role(session, conn.workspace_id, user.id)
+    editable = info.editable and not conn.read_only and role in (Role.owner, Role.editor)
     return {
         "schema": info.schema,
         "name": info.name,
@@ -323,7 +324,7 @@ async def get_table(
         "can_update": editable and info.can_update,
         "can_insert": editable and info.can_insert,
         "can_delete": editable and info.can_delete,
-        "read_only_reason": _read_only_reason(conn, info),
+        "read_only_reason": "workspace" if role == Role.viewer else _read_only_reason(conn, info),
     }
 
 

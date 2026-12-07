@@ -15,7 +15,7 @@ import {
 import { useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 
-import { api, type WorkbookItem } from '../api/client';
+import { api, type WorkbookItem, type Workspace } from '../api/client';
 import {
   Button,
   Dialog,
@@ -29,6 +29,7 @@ import {
   Spinner,
   useToast,
 } from '../components/ui';
+import { WorkspaceIconSelect } from '../components/WorkspaceIconSelect';
 import { formatWhen } from '../lib/format';
 
 type View = 'all' | 'recent' | 'favorites' | 'shared';
@@ -47,14 +48,15 @@ export function HomePage({ view = 'all' }: { view?: View }) {
   const queryClient = useQueryClient();
   const fileInput = useRef<HTMLInputElement>(null);
   const [q, setQ] = useState('');
-  const [renaming, setRenaming] = useState<WorkbookItem | null>(null);
+  const [renaming, setRenaming] = useState<{ id: string; workspace?: boolean } | null>(null);
   const [newTitle, setNewTitle] = useState('');
+  const [workspaceIcon, setWorkspaceIcon] = useState('folder');
   const [busy, setBusy] = useState(false);
 
   const workspaces = useQuery({ queryKey: ['workspaces'], queryFn: api.workspaces });
   const workspace = workspaces.data?.find((w) => w.id === workspaceId);
-  const targetWorkspace = workspace ?? workspaces.data?.find((w) => w.is_personal);
-  const canCreate = !workspace || workspace.role !== 'viewer';
+  const targetWorkspace = workspace ?? (workspaceId ? undefined : workspaces.data?.find((w) => w.role !== 'viewer'));
+  const canCreate = !!targetWorkspace && targetWorkspace.role !== 'viewer';
 
   const listKey = ['workbooks', view, workspaceId ?? null, q];
   const list = useQuery({
@@ -63,6 +65,11 @@ export function HomePage({ view = 'all' }: { view?: View }) {
   });
 
   const heading = workspace ? workspace.name : TITLES[view].title;
+  const emptyDescription = view !== 'all' || canCreate
+    ? TITLES[view].empty
+    : workspaceId
+      ? 'В этом пространстве нет таблиц.'
+      : 'Создайте рабочее пространство, чтобы добавлять таблицы.';
 
   async function refreshList() {
     await queryClient.invalidateQueries({ queryKey: ['workbooks'] });
@@ -112,11 +119,31 @@ export function HomePage({ view = 'all' }: { view?: View }) {
   }
 
   async function rename() {
-    if (!renaming) return;
+    if (!renaming || !newTitle.trim()) return;
     try {
-      await api.updateWorkbook(renaming.id, { title: newTitle.trim() });
+      if (renaming.workspace) {
+        await api.updateWorkspace(renaming.id, newTitle.trim(), workspaceIcon);
+        await queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      } else {
+        await api.updateWorkbook(renaming.id, { title: newTitle.trim() });
+      }
       setRenaming(null);
       await refreshList();
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    }
+  }
+
+  async function removeWorkspace(space: Workspace) {
+    if (!window.confirm(`Удалить «${space.name}», его таблицы и сохранённые подключения? Это действие необратимо.`)) return;
+    try {
+      await api.deleteWorkspace(space.id);
+      navigate('/', { replace: true });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['workspaces'] }),
+        queryClient.invalidateQueries({ queryKey: ['connections'] }),
+        refreshList(),
+      ]);
     } catch (error) {
       toast((error as Error).message, 'error');
     }
@@ -126,6 +153,27 @@ export function HomePage({ view = 'all' }: { view?: View }) {
     <main className="window relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
       <header className="flex items-center gap-4 px-8 pb-4 pt-7">
         <h1 className="text-[28px] font-bold tracking-tight">{heading}</h1>
+        {workspace?.role === 'owner' && (
+          <Menu>
+            <MenuTrigger asChild>
+              <Button variant="ghost" aria-label="Действия с рабочим пространством">
+                <MoreHorizontal className="size-5" />
+              </Button>
+            </MenuTrigger>
+            <MenuContent>
+              <MenuItem icon={<Pencil className="size-4" />} onSelect={() => {
+                setRenaming({ id: workspace.id, workspace: true });
+                setNewTitle(workspace.name);
+                setWorkspaceIcon(workspace.icon);
+              }}>
+                Изменить пространство
+              </MenuItem>
+              <MenuItem danger icon={<Trash2 className="size-4" />} onSelect={() => void removeWorkspace(workspace)}>
+                Удалить пространство
+              </MenuItem>
+            </MenuContent>
+          </Menu>
+        )}
         <div className="ml-auto flex items-center gap-3">
           <div className="relative">
             <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-fg-subtle" />
@@ -246,7 +294,9 @@ export function HomePage({ view = 'all' }: { view?: View }) {
         ) : (
           <div className="flex h-64 flex-col items-center justify-center gap-3 text-center">
             <FileSpreadsheet className="size-10 text-fg-subtle" strokeWidth={1.25} />
-            <p className="max-w-sm text-[14px] text-fg-muted">{q ? 'Ничего не найдено.' : TITLES[view].empty}</p>
+            <p className="max-w-sm text-[14px] text-fg-muted">
+              {q ? 'Ничего не найдено.' : emptyDescription}
+            </p>
           </div>
         )}
       </div>
@@ -254,7 +304,7 @@ export function HomePage({ view = 'all' }: { view?: View }) {
       <Dialog
         open={renaming !== null}
         onOpenChange={(open) => !open && setRenaming(null)}
-        title="Переименовать таблицу"
+        title={renaming?.workspace ? 'Изменить рабочее пространство' : 'Переименовать таблицу'}
         footer={
           <>
             <Button variant="ghost" onClick={() => setRenaming(null)}>
@@ -266,14 +316,18 @@ export function HomePage({ view = 'all' }: { view?: View }) {
           </>
         }
       >
-        <Field label="Название">
-          <Input
-            autoFocus
-            value={newTitle}
-            onChange={(e) => setNewTitle(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void rename()}
-          />
-        </Field>
+        <div className="flex flex-col gap-4">
+          <Field label="Название">
+            <Input
+              autoFocus
+              value={newTitle}
+              maxLength={renaming?.workspace ? 120 : undefined}
+              onChange={(e) => setNewTitle(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && void rename()}
+            />
+          </Field>
+          {renaming?.workspace && <WorkspaceIconSelect value={workspaceIcon} onChange={setWorkspaceIcon} />}
+        </div>
       </Dialog>
     </main>
   );

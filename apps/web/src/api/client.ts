@@ -130,7 +130,7 @@ export interface DbTableInfo {
   can_update: boolean;
   can_insert: boolean;
   can_delete: boolean;
-  read_only_reason: 'connection' | 'not_a_table' | 'no_primary_key' | null;
+  read_only_reason: 'connection' | 'not_a_table' | 'no_primary_key' | 'workspace' | null;
 }
 
 export type FilterOp =
@@ -259,6 +259,9 @@ export const api = {
   workspaces: () => request<Workspace[]>('GET', '/workspaces'),
   createWorkspace: (name: string, icon = 'folder') =>
     request<Workspace>('POST', '/workspaces', { name, icon }),
+  updateWorkspace: (id: string, name: string, icon: string) =>
+    request<Workspace>('PATCH', `/workspaces/${id}`, { name, icon }),
+  deleteWorkspace: (id: string) => request<void>('DELETE', `/workspaces/${id}`),
 
   workbooks: (params: { view?: string; workspace_id?: string; q?: string }) =>
     request<WorkbookItem[]>('GET', `/workbooks${query(params)}`),

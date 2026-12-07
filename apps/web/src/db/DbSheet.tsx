@@ -22,8 +22,9 @@ import { Button, Input, Select, Spinner, Tooltip, useToast } from '../components
 import { EMPTY_SELECTION, readSelection, type SelectionState } from '../editor/actions';
 import { FormulaBar } from '../editor/FormulaBar';
 import { useInversion } from '../editor/inversion';
-import { InvertButton } from '../editor/Toolbar';
+import { Toolbar } from '../editor/Toolbar';
 import { bootUniver, type FUniver } from '../editor/univer';
+import { useAuth } from '../lib/auth';
 import { formatNumber } from '../lib/format';
 import { useSaveShortcut, useUnsavedGuard } from '../lib/unsaved';
 import { DbSheetController, type Query, type SheetState } from './sheetController';
@@ -32,6 +33,7 @@ const READ_ONLY_REASONS: Record<NonNullable<DbTableInfo['read_only_reason']>, st
   connection: 'Подключение только для чтения',
   not_a_table: 'Это представление — редактирование недоступно',
   no_primary_key: 'У таблицы нет первичного ключа — редактирование недоступно',
+  workspace: 'У вас есть доступ только для чтения',
 };
 
 const FILTER_OPS: Array<{ op: FilterOp; label: string; noValue?: boolean }> = [
@@ -60,6 +62,7 @@ const EMPTY_STATE: SheetState = {
 
 export function DbSheet({ connectionId, schema, table }: { connectionId: string; schema: string; table: string }) {
   const toast = useToast();
+  const userId = useAuth().user?.id;
   const info = useQuery({
     queryKey: ['table', connectionId, schema, table],
     queryFn: () => api.table(connectionId, schema, table),
@@ -73,14 +76,16 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
   const [selection, setSelection] = useState<SelectionState>(EMPTY_SELECTION);
   const [query, setQuery] = useState<Query>({ sort: [], filters: [] });
   const [saving, setSaving] = useState(false);
+  const [zoom, setZoom] = useState(1);
 
   const dirty = state.edited + state.inserted + state.deleted > 0;
   const [inverted, toggleInverted] = useInversion(univer);
 
   useEffect(() => {
-    if (!meta || !container.current) return;
+    if (!meta || !container.current || !userId) return;
     const handle = bootUniver(container.current, { contextMenu: false, textFormatMarks: false });
     const ctrl = new DbSheetController(handle.api, {
+      userId,
       connectionId,
       schema,
       table,
@@ -91,20 +96,29 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
     controller.current = ctrl;
     // SelectionChanged is not wired for workbooks created after the first render (Univer 1.2),
     // so follow the selection operation instead.
-    const selectionSub = handle.api.addEvent(handle.api.Event.CommandExecuted, (event) => {
-      if (event.id === 'sheet.operation.set-selections') setSelection(readSelection(handle.api));
+    let frame = 0;
+    const selectionSub = handle.api.addEvent(handle.api.Event.CommandExecuted, () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const sheet = handle.api.getActiveWorkbook()?.getActiveSheet();
+        if (!sheet) return;
+        setSelection(readSelection(handle.api));
+        setZoom(sheet.getZoom());
+      });
     });
     void ctrl.load({ sort: [], filters: [] }).then(() => setSelection(readSelection(handle.api)));
     setUniver(handle.api);
     return () => {
       selectionSub.dispose();
+      cancelAnimationFrame(frame);
       ctrl.dispose();
       controller.current = null;
       setUniver(null);
       // Univer schedules work after dispose in StrictMode remounts; defer the teardown.
       window.setTimeout(() => handle.dispose(), 0);
     };
-  }, [meta, connectionId, schema, table, toast]);
+  }, [meta, connectionId, schema, table, toast, userId]);
 
   const save = useCallback(async (): Promise<boolean> => {
     const ctrl = controller.current;
@@ -126,20 +140,19 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
 
   /** Return keyboard focus to the sheet after a toolbar action. */
   function focusSheet() {
-    requestAnimationFrame(() => {
-      const host = container.current;
-      // Univer reads keystrokes from its hidden cell editor element.
-      const editor =
-        host?.querySelector<HTMLElement>('[data-u-comp="editor"][id*="INTERNAL_EDITOR"]') ??
-        host?.querySelector<HTMLElement>('[data-u-comp="editor"]');
-      editor?.focus();
-    });
+    const host = container.current;
+    // Univer reads keystrokes from its hidden cell editor element.
+    const editor =
+      host?.querySelector<HTMLElement>('[data-u-comp="editor"][id*="INTERNAL_EDITOR"]') ??
+      host?.querySelector<HTMLElement>('[data-u-comp="editor"]');
+    editor?.focus();
   }
 
   function reload(next: Query = query) {
     if (dirty && !window.confirm('Несохранённые изменения будут потеряны. Продолжить?')) return false;
-    setQuery(next);
-    void controller.current?.load(next);
+    void controller.current?.load(next).then((loaded) => {
+      if (loaded) setQuery(next);
+    });
     return true;
   }
 
@@ -184,9 +197,8 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
           <FilterControl meta={meta} query={query} onApply={(filters) => reload({ ...query, filters })} />
           {meta.can_insert && (
             <Tooltip label="Новые строки вводятся под последней строкой таблицы">
-              <Button size="sm" variant="ghost" icon={<ListPlus className="size-4" />} onClick={() => {
-                  controller.current?.focusNewRow();
-                  focusSheet();
+              <Button size="sm" variant="ghost" icon={<ListPlus className="size-4" />} disabled={saving || state.loading} onClick={() => {
+                  void controller.current?.focusNewRow().then(focusSheet);
                 }}>
                 Строка
               </Button>
@@ -212,22 +224,38 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
               Обновить
             </Button>
           </Tooltip>
-          <InvertButton
-            inverted={inverted}
-            disabled={!univer}
-            onToggle={() => {
-              toggleInverted();
-              focusSheet();
-            }}
-          />
         </div>
       </div>
 
-      {editable && (
-        <div className="flex shrink-0 items-center gap-2">
-          <div className="min-w-0 flex-1">
-            <FormulaBar api={univer} selection={selection} readOnly={!editable} />
-          </div>
+      <div className="shrink-0 rounded-2xl bg-white/[0.02] hairline">
+        <Toolbar
+          api={univer}
+          selection={selection}
+          readOnly={!editable || saving || state.loading}
+          zoom={zoom}
+          onZoom={(value) => {
+            univer?.getActiveWorkbook()?.getActiveSheet().zoom(value);
+            setZoom(value);
+          }}
+          inverted={inverted}
+          onToggleInverted={() => {
+            toggleInverted();
+            focusSheet();
+          }}
+          database
+        />
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <FormulaBar
+            api={univer}
+            selection={selection}
+            readOnly={!editable || saving || state.loading}
+            onCommit={(text) => controller.current?.setInput(text)}
+          />
+        </div>
+        {editable && (
           <div className={clsx('flex shrink-0 items-center gap-2', !dirty && 'invisible')}>
             <span className="text-[12px] text-warn">
               {[
@@ -245,8 +273,8 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
               Сохранить
             </Button>
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl bg-[#101016] hairline">
         <div ref={container} className="univer-host min-h-0 flex-1" />

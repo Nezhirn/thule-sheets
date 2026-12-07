@@ -129,6 +129,12 @@ export function run(api: FUniver, id: string, params?: object): void {
   void api.executeCommand(id, params);
 }
 
+function insertAtSelection(api: FUniver, id: string): void {
+  const sheet = api.getActiveWorkbook()?.getActiveSheet();
+  if (sheet && !sheet.getActiveRange()) sheet.getRange(0, 0).activate();
+  run(api, id);
+}
+
 export const commands = {
   undo: (api: FUniver) => void api.undo(),
   redo: (api: FUniver) => void api.redo(),
@@ -158,10 +164,10 @@ export const commands = {
   numberFormat: (api: FUniver, pattern: string) => activeRange(api)?.setNumberFormat(pattern),
   addDecimal: (api: FUniver) => run(api, 'sheet.command.numfmt.add.decimal.command'),
   subtractDecimal: (api: FUniver) => run(api, 'sheet.command.numfmt.subtract.decimal.command'),
-  insertRowBefore: (api: FUniver) => run(api, 'sheet.command.insert-row-before'),
-  insertRowAfter: (api: FUniver) => run(api, 'sheet.command.insert-row-after'),
-  insertColBefore: (api: FUniver) => run(api, 'sheet.command.insert-col-before'),
-  insertColAfter: (api: FUniver) => run(api, 'sheet.command.insert-col-after'),
+  insertRowBefore: (api: FUniver) => insertAtSelection(api, 'sheet.command.insert-row-before'),
+  insertRowAfter: (api: FUniver) => insertAtSelection(api, 'sheet.command.insert-row-after'),
+  insertColBefore: (api: FUniver) => insertAtSelection(api, 'sheet.command.insert-col-before'),
+  insertColAfter: (api: FUniver) => insertAtSelection(api, 'sheet.command.insert-col-after'),
   removeRows: (api: FUniver) => run(api, 'sheet.command.remove-row-by-range'),
   removeCols: (api: FUniver) => run(api, 'sheet.command.remove-col-by-range'),
   sortAsc: (api: FUniver) => run(api, 'sheet.command.sort-range-asc'),

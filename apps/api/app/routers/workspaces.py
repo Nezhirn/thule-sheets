@@ -5,7 +5,8 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import delete, select
 
 from app.deps import CurrentUser, SessionDep, require_workspace_role
-from app.models import Role, User, Workspace, WorkspaceMember
+from app.models import DbConnection, Role, User, Workspace, WorkspaceMember
+from app.pg.pools import pools
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
@@ -95,11 +96,18 @@ async def update_workspace(
 @router.delete("/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_workspace(workspace_id: uuid.UUID, user: CurrentUser, session: SessionDep) -> None:
     await require_workspace_role(session, workspace_id, user, Role.owner)
-    workspace = await session.get_one(Workspace, workspace_id)
-    if workspace.is_personal:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Personal workspace cannot be deleted")
+    workspace = await session.get(Workspace, workspace_id)
+    if workspace is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Workspace not found")
+    connection_ids = (
+        await session.scalars(
+            select(DbConnection.id).where(DbConnection.workspace_id == workspace_id)
+        )
+    ).all()
     await session.delete(workspace)
     await session.commit()
+    for connection_id in connection_ids:
+        await pools.drop(connection_id)
 
 
 @router.get("/{workspace_id}/members")

@@ -25,6 +25,7 @@ import { InsertFromDbDialog, ShareDialog, VersionsDialog } from '../editor/dialo
 import { FormulaBar } from '../editor/FormulaBar';
 import { useInversion } from '../editor/inversion';
 import { SheetTabs, type SheetInfo } from '../editor/SheetTabs';
+import { extendSheet, SHEET_SCROLL_OPERATIONS } from '../editor/sheetCapacity';
 import { Toolbar } from '../editor/Toolbar';
 import { bootUniver, createWorkbook, type FUniver, type UniverHandle } from '../editor/univer';
 import { useAuth } from '../lib/auth';
@@ -141,6 +142,24 @@ export function WorkbookPage() {
       handle.current = null;
     };
   }, [detail.data, refreshUi]);
+
+  useEffect(() => {
+    if (!univer || readOnly) return;
+    let frame = 0;
+    const subscription = univer.addEvent(univer.Event.CommandExecuted, (event) => {
+      if (!SHEET_SCROLL_OPERATIONS.has(event.id) || frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const sheet = univer.getActiveWorkbook()?.getActiveSheet();
+        const visible = sheet?.getVisibleRange();
+        if (sheet && visible) extendSheet(univer, sheet, visible.endRow, visible.endColumn);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      subscription.dispose();
+    };
+  }, [univer, readOnly]);
 
   useEffect(() => {
     if (title) document.title = `${title} — Thule Sheets`;
@@ -486,7 +505,12 @@ export function WorkbookPage() {
         />
       </div>
 
-      <FormulaBar api={univer} selection={selection} readOnly={readOnly} />
+      <FormulaBar
+        api={univer}
+        selection={selection}
+        readOnly={readOnly}
+        onJump={(sheet, row, column) => { if (univer && !readOnly) extendSheet(univer, sheet, row, column); }}
+      />
 
       {/* Sheet */}
       <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl bg-[#101016] hairline">

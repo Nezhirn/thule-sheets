@@ -138,6 +138,7 @@ export function Toolbar({
   onZoom,
   inverted,
   onToggleInverted,
+  database = false,
 }: {
   api: FUniver | null;
   selection: SelectionState;
@@ -146,6 +147,7 @@ export function Toolbar({
   onZoom: (value: number) => void;
   inverted: boolean;
   onToggleInverted: () => void;
+  database?: boolean;
 }) {
   const disabled = !api || readOnly;
   const call = (fn: (api: FUniver) => void) => () => api && fn(api);
@@ -319,9 +321,11 @@ export function Toolbar({
       </Dropdown>
       <Divider />
 
-      <IconButton label="Фильтр" disabled={disabled} onClick={call(commands.toggleFilter)}>
-        <Filter className="size-[17px]" />
-      </IconButton>
+      {!database && (
+        <IconButton label="Фильтр" disabled={disabled} onClick={call(commands.toggleFilter)}>
+          <Filter className="size-[17px]" />
+        </IconButton>
+      )}
       <Menu>
         <MenuTrigger asChild>
           <IconButton label="Ещё" disabled={!api}>
@@ -329,13 +333,13 @@ export function Toolbar({
           </IconButton>
         </MenuTrigger>
         <MenuContent align="end">
-          <MenuItem disabled={disabled} onSelect={call(commands.merge)}>
-            Объединить ячейки
-          </MenuItem>
-          <MenuItem disabled={disabled} onSelect={call(commands.unmerge)}>
-            Разъединить ячейки
-          </MenuItem>
-          <MenuSeparator />
+          {!database && (
+            <>
+              <MenuItem disabled={disabled} onSelect={call(commands.merge)}>Объединить ячейки</MenuItem>
+              <MenuItem disabled={disabled} onSelect={call(commands.unmerge)}>Разъединить ячейки</MenuItem>
+              <MenuSeparator />
+            </>
+          )}
           <MenuItem disabled={disabled} onSelect={() => api && commands.vAlign(api, 'top')}>
             По верхнему краю
           </MenuItem>
@@ -346,12 +350,12 @@ export function Toolbar({
             По нижнему краю
           </MenuItem>
           <MenuSeparator />
-          <MenuItem disabled={disabled} onSelect={call(commands.conditionalFormatting)}>
-            Условное форматирование…
-          </MenuItem>
-          <MenuItem disabled={disabled} onSelect={call(commands.dataValidation)}>
-            Проверка данных…
-          </MenuItem>
+          {!database && (
+            <>
+              <MenuItem disabled={disabled} onSelect={call(commands.conditionalFormatting)}>Условное форматирование…</MenuItem>
+              <MenuItem disabled={disabled} onSelect={call(commands.dataValidation)}>Проверка данных…</MenuItem>
+            </>
+          )}
           <MenuItem disabled={disabled} onSelect={call(commands.clearFormat)}>
             Очистить форматирование
           </MenuItem>
