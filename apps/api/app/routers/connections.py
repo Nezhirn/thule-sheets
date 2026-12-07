@@ -8,20 +8,12 @@ from typing import Any, Literal
 import asyncpg
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep, require_workspace_role
-from app.models import (
-    AuditLog,
-    DbConnection,
-    Role,
-    TableComputedColumn,
-    User,
-    WorkspaceMember,
-)
+from app.models import AuditLog, DbConnection, Role, User, WorkspaceMember
 from app.pg import catalog
-from app.pg import views as view_sql
 from app.pg.pools import (
     SSL_MODES,
     ConnectionConfigError,
@@ -100,24 +92,6 @@ class ApplyChangesIn(BaseModel):
     updates: list[catalog.RowChange] = Field(default_factory=list, max_length=5000)
     inserts: list[catalog.RowInsert] = Field(default_factory=list, max_length=5000)
     deletes: list[catalog.RowDelete] = Field(default_factory=list, max_length=5000)
-
-
-class ComputedColumnIn(BaseModel):
-    name: str = Field(min_length=1, max_length=63)
-    # Spreadsheet formula over the first data row, e.g. =C1*D1 or =ROUND(C1*1.2, 2).
-    formula: str = Field(min_length=1, max_length=2000)
-    position: int = Field(default=0, ge=0, le=1000)
-
-
-class ComputedColumnsIn(BaseModel):
-    # The full ordered list: saving replaces the definitions of this table.
-    columns: list[ComputedColumnIn] = Field(default_factory=list, max_length=50)
-
-
-class ViewIn(BaseModel):
-    name: str = Field(min_length=1, max_length=63)
-    columns: list[ComputedColumnIn] = Field(min_length=1, max_length=50)
-    replace: bool = False
 
 
 class QueryIn(BaseModel):
@@ -514,162 +488,6 @@ async def delete_rows(
         {"schema": schema, "table": table, "count": deleted, "keys": data.keys[:50]},
     )
     return {"deleted": deleted}
-
-
-# ------------------------------------------------------------------ computed columns
-
-
-@router.get("/{connection_id}/schemas/{schema}/tables/{table}/computed-columns")
-async def list_computed_columns(
-    connection_id: uuid.UUID,
-    schema: str,
-    table: str,
-    user: CurrentUser,
-    session: SessionDep,
-) -> list[dict[str, Any]]:
-    """Computed columns of a table sheet, restored when the table is opened."""
-    await _get_connection(session, connection_id, user, Role.viewer)
-    rows = await session.scalars(
-        select(TableComputedColumn)
-        .where(
-            TableComputedColumn.connection_id == connection_id,
-            TableComputedColumn.schema == schema,
-            TableComputedColumn.table_name == table,
-        )
-        .order_by(TableComputedColumn.position, TableComputedColumn.name)
-    )
-    return [
-        {"name": row.name, "formula": row.formula, "position": row.position} for row in rows
-    ]
-
-
-@router.put("/{connection_id}/schemas/{schema}/tables/{table}/computed-columns")
-async def save_computed_columns(
-    connection_id: uuid.UUID,
-    schema: str,
-    table: str,
-    data: ComputedColumnsIn,
-    user: CurrentUser,
-    session: SessionDep,
-) -> list[dict[str, Any]]:
-    """Replace the computed columns of a table sheet; an empty list removes them."""
-    conn = await _get_connection(session, connection_id, user, Role.editor)
-    seen: set[str] = set()
-    for column in data.columns:
-        if not view_sql.IDENT_RE.match(column.name):
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST, f"Недопустимое имя столбца: {column.name!r}"
-            )
-        if column.name in seen:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST, f"Столбец {column.name!r} повторяется"
-            )
-        seen.add(column.name)
-
-    # Validate the formulas against the real table before storing them.
-    async with _acquire(conn) as db:
-        try:
-            info = await catalog.table_info(db, schema, table)
-        except Exception as exc:
-            raise _db_error(exc) from exc
-        for column in data.columns:
-            if column.name in info.columns_by_name:
-                raise HTTPException(
-                    status.HTTP_400_BAD_REQUEST,
-                    f"Столбец {column.name!r} уже есть в таблице",
-                )
-            try:
-                view_sql.translate(column.formula, info.columns)
-            except view_sql.FormulaError as exc:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-
-    await session.execute(
-        delete(TableComputedColumn).where(
-            TableComputedColumn.connection_id == connection_id,
-            TableComputedColumn.schema == schema,
-            TableComputedColumn.table_name == table,
-        )
-    )
-    for index, column in enumerate(data.columns):
-        session.add(
-            TableComputedColumn(
-                connection_id=connection_id,
-                schema=schema,
-                table_name=table,
-                name=column.name,
-                formula=column.formula,
-                position=index,
-                created_by=user.id,
-            )
-        )
-    await session.commit()
-    return [
-        {"name": column.name, "formula": column.formula, "position": index}
-        for index, column in enumerate(data.columns)
-    ]
-
-
-# ------------------------------------------------------------------ computed views
-
-
-@router.post(
-    "/{connection_id}/schemas/{schema}/tables/{table}/views",
-    status_code=status.HTTP_201_CREATED,
-)
-async def create_computed_view(
-    connection_id: uuid.UUID,
-    schema: str,
-    table: str,
-    data: ViewIn,
-    user: CurrentUser,
-    session: SessionDep,
-) -> dict[str, Any]:
-    """Save computed columns of a table sheet as a database view."""
-    conn = await _writable(session, connection_id, user)
-    async with _acquire(conn) as db:
-        try:
-            info = await catalog.table_info(db, schema, table)
-            expressions = [
-                (column.name, view_sql.translate(column.formula, info.columns))
-                for column in data.columns
-            ]
-            version = int(await db.fetchval("SHOW server_version_num"))
-            row_level_security = bool(
-                await db.fetchval(
-                    "SELECT relrowsecurity OR relforcerowsecurity "
-                    "FROM pg_class WHERE oid = $1",
-                    info.oid,
-                )
-            )
-            sql = view_sql.create_view_sql(
-                info,
-                data.name,
-                expressions,
-                data.replace,
-                security_invoker=view_sql.view_security(version, row_level_security),
-            )
-            await db.execute(sql)
-        except view_sql.FormulaError as exc:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-        except Exception as exc:
-            raise _db_error(exc) from exc
-    await _audit(
-        session,
-        user,
-        "db.view.create",
-        conn,
-        {
-            "schema": schema,
-            "table": table,
-            "view": data.name,
-            "columns": [c.model_dump() for c in data.columns],
-        },
-    )
-    return {
-        "schema": schema,
-        "name": data.name,
-        "columns": [c.name for c in data.columns],
-    }
 
 
 # ------------------------------------------------------------------ queries

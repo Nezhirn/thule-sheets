@@ -158,27 +158,11 @@ export const commands = {
   numberFormat: (api: FUniver, pattern: string) => activeRange(api)?.setNumberFormat(pattern),
   addDecimal: (api: FUniver) => run(api, 'sheet.command.numfmt.add.decimal.command'),
   subtractDecimal: (api: FUniver) => run(api, 'sheet.command.numfmt.subtract.decimal.command'),
-  insertRowBefore: (api: FUniver, count = 1) => run(api, 'sheet.command.insert-row-before', { value: count }),
-  insertRowAfter: (api: FUniver, count = 1) => run(api, 'sheet.command.insert-row-after', { value: count }),
-  /** Append blank rows at the end of the sheet (an empty sheet starts with 1000). */
-  addRows: (api: FUniver, count = 100) => {
-    const sheet = api.getActiveWorkbook()?.getActiveSheet();
-    if (sheet) sheet.insertRowsAfter(sheet.getMaxRows() - 1, count);
-  },
+  insertRowBefore: (api: FUniver) => run(api, 'sheet.command.insert-row-before'),
+  insertRowAfter: (api: FUniver) => run(api, 'sheet.command.insert-row-after'),
   insertColBefore: (api: FUniver) => run(api, 'sheet.command.insert-col-before'),
   insertColAfter: (api: FUniver) => run(api, 'sheet.command.insert-col-after'),
-  removeRows: (api: FUniver) => {
-    const workbook = api.getActiveWorkbook();
-    const sheet = workbook?.getActiveSheet();
-    const range = activeRange(api)?.getRange();
-    if (workbook && sheet && range) {
-      run(api, 'sheet.command.remove-row-by-range', {
-        unitId: workbook.getId(),
-        subUnitId: sheet.getSheetId(),
-        range,
-      });
-    }
-  },
+  removeRows: (api: FUniver) => run(api, 'sheet.command.remove-row-by-range'),
   removeCols: (api: FUniver) => run(api, 'sheet.command.remove-col-by-range'),
   sortAsc: (api: FUniver) => run(api, 'sheet.command.sort-range-asc'),
   sortDesc: (api: FUniver) => run(api, 'sheet.command.sort-range-desc'),

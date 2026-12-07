@@ -9,9 +9,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings, validate_production
 from app.db import engine
-from app.live import broker
 from app.pg.pools import pools
-from app.routers import auth, connections, files, install, live, workbooks, workspaces
+from app.routers import auth, connections, files, workbooks, workspaces
 
 logging.basicConfig(level=logging.INFO)
 
@@ -19,9 +18,7 @@ logging.basicConfig(level=logging.INFO)
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     validate_production(get_settings())
-    await broker.start()
     yield
-    await broker.stop()
     await pools.close_all()
     await engine.dispose()
 
@@ -38,12 +35,10 @@ def create_app() -> FastAPI:
 
     api = APIRouter(prefix="/api")
     api.include_router(auth.router)
-    api.include_router(install.router)
     api.include_router(workspaces.router)
     # files first: "/workbooks/import" must not be captured by "/workbooks/{id}".
     api.include_router(files.router)
     api.include_router(workbooks.router)
-    api.include_router(live.router)
     api.include_router(connections.router)
 
     @api.get("/health", tags=["meta"])

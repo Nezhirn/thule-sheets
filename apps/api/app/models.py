@@ -52,10 +52,6 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(320), unique=True)
     name: Mapped[str] = mapped_column(String(120))
     password_hash: Mapped[str] = mapped_column(String(255))
-    # Workspace new workbooks go to when the user has not picked one explicitly.
-    default_workspace_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True
-    )
     created_at: Mapped[datetime] = _created_at()
 
 
@@ -100,13 +96,6 @@ class Workbook(Base):
     rev: Mapped[int] = mapped_column(Integer, default=0)
     saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     saved_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
-    # Opt-in realtime collaboration: edits travel over the websocket and form a journal
-    # that is flushed to this table in batches, while clients compact snapshots in the
-    # background. Off means the classic explicit-save behaviour.
-    live_mode: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
-    # Highest live operation included in `snapshot`; operations above it are replayed
-    # by the client on open.
-    op_rev: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class WorkbookVersion(Base):
@@ -122,22 +111,6 @@ class WorkbookVersion(Base):
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL")
     )
-    created_at: Mapped[datetime] = _created_at()
-
-
-class WorkbookOp(Base):
-    """Journal of live edits (Univer mutations), batched into the database off the hot path."""
-
-    __tablename__ = "workbook_ops"
-
-    workbook_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("workbooks.id", ondelete="CASCADE"), primary_key=True
-    )
-    rev: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL")
-    )
-    op: Mapped[JSON] = mapped_column(JSONB)
     created_at: Mapped[datetime] = _created_at()
 
 
@@ -200,47 +173,6 @@ class DbConnection(Base):
     created_at: Mapped[datetime] = _created_at()
 
 
-class TableComputedColumn(Base):
-    """Computed column of a table sheet: a formula shown next to the table columns.
-
-    Definitions belong to the connection, not to a browser: reopening the table restores
-    them for everyone who has access. "Save as view" additionally materialises the same
-    formulas in the database.
-    """
-
-    __tablename__ = "table_computed_columns"
-    __table_args__ = (
-        UniqueConstraint("connection_id", "schema", "table_name", "name"),
-        Index("ix_table_computed_columns_target", "connection_id", "schema", "table_name"),
-    )
-
-    id: Mapped[uuid.UUID] = _uuid_pk()
-    connection_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("db_connections.id", ondelete="CASCADE")
-    )
-    schema: Mapped[str] = mapped_column(String(120))
-    table_name: Mapped[str] = mapped_column(String(120))
-    name: Mapped[str] = mapped_column(String(63))
-    formula: Mapped[str] = mapped_column(String(2000))
-    position: Mapped[int] = mapped_column(Integer, default=0)
-    created_by: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("users.id", ondelete="SET NULL")
-    )
-    created_at: Mapped[datetime] = _created_at()
-
-
-class AppSetting(Base):
-    """Runtime settings chosen by the install page (live backend, Redis URL, ...)."""
-
-    __tablename__ = "app_settings"
-
-    key: Mapped[str] = mapped_column(String(80), primary_key=True)
-    value: Mapped[Any] = mapped_column(JSONB)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
-    )
-
-
 class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (Index("ix_audit_log_target", "target_type", "target_id"),)
@@ -255,18 +187,15 @@ class AuditLog(Base):
 
 
 __all__ = [
-    "AppSetting",
     "AuditLog",
     "Base",
     "DbConnection",
     "Favorite",
     "RecentView",
-    "TableComputedColumn",
     "Role",
     "ROLE_RANK",
     "User",
     "Workbook",
-    "WorkbookOp",
     "WorkbookShare",
     "WorkbookVersion",
     "Workspace",

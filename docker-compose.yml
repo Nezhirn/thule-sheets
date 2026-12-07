@@ -17,19 +17,6 @@ services:
       timeout: 3s
       retries: 20
 
-  # Realtime collaboration (opt-in per workbook) needs Redis for fan-out between workers.
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redisdata:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
   app:
     build:
       context: .
@@ -42,11 +29,8 @@ services:
       THULE_DB_NAME: thule_sheets
       THULE_DB_USER: thule
       THULE_DB_PASSWORD: ${POSTGRES_PASSWORD:-thule}
-      THULE_REDIS_URL: ${THULE_REDIS_URL:-redis://redis:6379/0}
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     ports:
       # Port publishing lives here only; the image always listens on 8000.
@@ -54,4 +38,3 @@ services:
 
 volumes:
   pgdata:
-  redisdata:

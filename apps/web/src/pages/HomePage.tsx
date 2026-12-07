@@ -53,10 +53,7 @@ export function HomePage({ view = 'all' }: { view?: View }) {
 
   const workspaces = useQuery({ queryKey: ['workspaces'], queryFn: api.workspaces });
   const workspace = workspaces.data?.find((w) => w.id === workspaceId);
-  // New workbooks go to the workspace the user marked as default, else to the personal one.
-  const defaultWorkspace =
-    workspaces.data?.find((w) => w.is_default) ?? workspaces.data?.find((w) => w.is_personal);
-  const targetWorkspace = workspace ?? defaultWorkspace;
+  const targetWorkspace = workspace ?? workspaces.data?.find((w) => w.is_personal);
   const canCreate = !workspace || workspace.role !== 'viewer';
 
   const listKey = ['workbooks', view, workspaceId ?? null, q];
@@ -128,15 +125,7 @@ export function HomePage({ view = 'all' }: { view?: View }) {
   return (
     <main className="window relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
       <header className="flex items-center gap-4 px-8 pb-4 pt-7">
-        <div className="min-w-0">
-          <h1 className="text-[28px] font-bold tracking-tight">{heading}</h1>
-          {!workspace && targetWorkspace && (
-            <p className="text-[12px] text-fg-subtle">
-              Новые таблицы создаются в «{targetWorkspace.name}»
-              {targetWorkspace.is_default ? ' (по умолчанию)' : ''}
-            </p>
-          )}
-        </div>
+        <h1 className="text-[28px] font-bold tracking-tight">{heading}</h1>
         <div className="ml-auto flex items-center gap-3">
           <div className="relative">
             <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-fg-subtle" />
