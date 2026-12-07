@@ -153,6 +153,18 @@ export function Sidebar() {
   const [icon, setIcon] = useState('folder');
   const [collapsed, toggleCollapsed] = useCollapsed();
 
+  const defaultWorkspaceId = workspaces.data?.find((workspace) => workspace.is_default)?.id ?? null;
+
+  async function setDefault(workspaceId: string | null) {
+    try {
+      await api.setDefaultWorkspace(workspaceId);
+      await queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      toast(workspaceId ? 'Пространство по умолчанию обновлено' : 'Пространство по умолчанию сброшено', 'success');
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    }
+  }
+
   async function createWorkspace() {
     try {
       const workspace = await api.createWorkspace(name.trim(), icon);
@@ -217,13 +229,39 @@ export function Sidebar() {
         </SectionTitle>
         <nav className="flex flex-col gap-0.5">
           {workspaces.data?.map((workspace) => (
-            <NavItem
-              key={workspace.id}
-              to={`/w/${workspace.id}`}
-              icon={WORKSPACE_ICONS[workspace.icon] ?? Folder}
-              label={workspace.name}
-              collapsed={collapsed}
-            />
+            <div key={workspace.id} className="group flex items-center gap-1">
+              <div className="min-w-0 flex-1">
+                <NavItem
+                  to={`/w/${workspace.id}`}
+                  icon={WORKSPACE_ICONS[workspace.icon] ?? Folder}
+                  label={workspace.name}
+                  collapsed={collapsed}
+                />
+              </div>
+              {!collapsed && (
+                <Tooltip
+                  label={
+                    workspace.id === defaultWorkspaceId
+                      ? 'Пространство по умолчанию — снимите отметку'
+                      : 'Сделать пространством по умолчанию'
+                  }
+                >
+                  <button
+                    aria-label="Пространство по умолчанию"
+                    aria-pressed={workspace.id === defaultWorkspaceId}
+                    onClick={() => void setDefault(workspace.id === defaultWorkspaceId ? null : workspace.id)}
+                    className={clsx(
+                      'mr-1 rounded-md p-1 transition hover:bg-hover',
+                      workspace.id === defaultWorkspaceId
+                        ? 'text-warn'
+                        : 'text-fg-subtle opacity-0 group-hover:opacity-100 hover:text-fg',
+                    )}
+                  >
+                    <Star className="size-3.5" fill={workspace.id === defaultWorkspaceId ? 'currentColor' : 'none'} />
+                  </button>
+                </Tooltip>
+              )}
+            </div>
           ))}
         </nav>
 

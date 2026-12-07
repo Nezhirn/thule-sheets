@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --test tests/formula.test.ts tests/live.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

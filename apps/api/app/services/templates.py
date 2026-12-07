@@ -26,7 +26,7 @@ def _id() -> str:
     return secrets.token_urlsafe(8).replace("-", "x").replace("_", "y")
 
 
-def _sheet(sheet_id: str, name: str, *, rows: int = 200, cols: int = 26) -> dict[str, Any]:
+def _sheet(sheet_id: str, name: str, *, rows: int = 1000, cols: int = 26) -> dict[str, Any]:
     return {
         "id": sheet_id,
         "name": name,

@@ -3,7 +3,7 @@ import httpx
 import pytest
 
 from app.config import get_settings
-from tests.conftest import RAW_DSN, personal_workspace, register
+from tests.conftest import RAW_DSN, db_connection, personal_workspace, register
 
 DEMO_SQL = """
 DROP SCHEMA IF EXISTS demo CASCADE;
@@ -36,25 +36,7 @@ async def demo_db() -> None:
 
 
 async def _connection(client: httpx.AsyncClient, read_only: bool = False) -> str:
-    await register(client, "db@example.com")
-    ws = await personal_workspace(client)
-    body = {
-        "workspace_id": ws,
-        "name": "Тестовая",
-        "host": "127.0.0.1",
-        "port": 55432,
-        "database": "thule_sheets_test",
-        "username": "thule",
-        "password": "thule",
-        "sslmode": "disable",
-        "read_only": read_only,
-    }
-    test = await client.post("/api/connections/test", json=body)
-    assert test.json()["ok"] is True, test.text
-    r = await client.post("/api/connections", json=body)
-    assert r.status_code == 201, r.text
-    assert "password" not in r.json()
-    return r.json()["id"]
+    return await db_connection(client, read_only)
 
 
 async def test_browse_and_page(client: httpx.AsyncClient, demo_db: None) -> None:

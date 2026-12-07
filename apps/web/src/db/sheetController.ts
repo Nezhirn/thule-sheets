@@ -3,10 +3,14 @@
  *
  * - Rows are fetched from the server in blocks as the user scrolls; sorting and filtering
  *   run on the server, so the sheet only ever holds a window of the table.
- * - Edits stay local until `save()`: changed cells, new rows (typed below the last row)
- *   and rows marked for deletion are highlighted and sent in one transaction.
+ * - Edits stay local until save(): changed cells, new rows and rows marked for deletion
+ *   are highlighted and sent in one transaction.
  * - Edits that cannot be saved (primary key, generated columns, formulas, structure
  *   changes such as inserting columns) are rejected before Univer applies them.
+ * - Computed columns live to the right of the table columns. Univer evaluates their
+ *   formulas locally; "save as view" turns the same formulas into a database view.
+ * - Cell formatting is a local view setting of this browser: it is not written to the
+ *   table, so it is kept in localStorage per connection and table.
  */
 import { BooleanNumber, CommandType, type ICellData, type IStyleData } from '@univerjs/core';
 
@@ -21,6 +25,7 @@ import {
   type RowsRequest,
 } from '../api/client';
 import type { FUniver } from '../editor/univer';
+import { evaluateFormula } from './formula';
 
 type Text = string | null;
 
@@ -31,17 +36,27 @@ const MAX_ROWS = 1_000_000;
 const SHEET_ID = 'db';
 const SET_RANGE_VALUES = 'sheet.mutation.set-range-values';
 const SET_ROW_COUNT = 'sheet.mutation.set-worksheet-row-count';
+const INSERT_ROW = 'sheet.mutation.insert-row';
 // Mutations a user may trigger on a database sheet. Anything else (insert/remove/move rows
-// or columns, merges, sheet changes, number formats, rules) cannot be saved to the table.
+// or columns, merges, sheet changes) cannot be saved to the table. Row count growth is
+// allowed because Univer grows the sheet when content is pasted below the last row.
 const ALLOWED_MUTATIONS = new Set([
   SET_RANGE_VALUES,
+  SET_ROW_COUNT,
+  // Pasting below the last row makes Univer insert blank rows to fit the block.
+  INSERT_ROW,
   'sheet.mutation.set-worksheet-col-width',
   'sheet.mutation.set-worksheet-row-height',
   'sheet.mutation.set-worksheet-row-auto-height',
   'sheet.mutation.set-worksheet-row-is-auto-height',
   'sheet.mutation.set-frozen',
+  'sheet.mutation.set-gridlines-color',
 ]);
-const SCROLL_OPERATIONS = new Set(['sheet.operation.set-scroll', 'sheet.operation.scroll-to-cell', 'sheet.operation.scroll-to-range']);
+const SCROLL_OPERATIONS = new Set([
+  'sheet.operation.set-scroll',
+  'sheet.operation.scroll-to-cell',
+  'sheet.operation.scroll-to-range',
+]);
 // Canvas colors are inverted in dark mode: these light colors render as dark tints.
 const EDITED: IStyleData = { bg: { rgb: '#FDE68A' } };
 const INSERTED: IStyleData = { bg: { rgb: '#BBF7D0' } };
@@ -50,6 +65,12 @@ const DELETED: IStyleData = { bg: { rgb: '#FECACA' }, st: { s: BooleanNumber.TRU
 export interface Query {
   sort: RowsRequest['sort'];
   filters: RowsRequest['filters'];
+}
+
+export interface ComputedColumn {
+  name: string;
+  /** Formula of the first data row, e.g. =C1*D1. */
+  formula: string;
 }
 
 export interface SheetState {
@@ -63,11 +84,14 @@ export interface SheetState {
 }
 
 interface Column {
-  info: DbColumn;
+  name: string;
   numeric: boolean;
   /** Not editable in existing rows. */
   locked: boolean;
   base: IStyleData;
+  info?: DbColumn;
+  /** Present for computed columns: the formula template of the first data row. */
+  formula?: string;
 }
 
 export interface ControllerOptions {
@@ -75,6 +99,7 @@ export interface ControllerOptions {
   schema: string;
   table: string;
   meta: DbTableInfo;
+  computed?: ComputedColumn[];
   onState: (state: SheetState) => void;
   onNotice: (message: string, kind?: 'error' | 'success') => void;
 }
@@ -93,13 +118,31 @@ function numberPattern(type: string): string | undefined {
   return scale && Number(scale) > 0 ? `0.${'0'.repeat(Number(scale))}` : undefined;
 }
 
+/** Shift the row part of every cell reference in a formula (row 1 becomes row r + 1). */
+export function shiftFormula(formula: string, rowDelta: number): string {
+  if (!rowDelta) return formula;
+  return formula.replace(
+    /(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})/g,
+    (_match, before: string, letters: string, after: string, row: string) =>
+      `${before}${letters}${after}${Number(row) + rowDelta}`,
+  );
+}
+
+function styleKey(row: number, column: number): string {
+  return `${row}:${column}`;
+}
+
 export class DbSheetController {
-  private readonly columns: Column[];
+  private columns: Column[] = [];
+  private baseCount = 0;
+  private computed: ComputedColumn[] = [];
   private unitId = '';
   private query: Query = { sort: [], filters: [] };
   private generation = 0;
   private internal = false;
   private disposers: Array<() => void> = [];
+  private styles = new Map<string, IStyleData>();
+  private styleTimer: number | undefined;
 
   private total = 0;
   private totalExact = true;
@@ -117,6 +160,8 @@ export class DbSheetController {
   private edits = new Map<number, Map<number, string>>();
   /** Non-empty cells of new rows (at and below `total`). */
   private added = new Map<number, Map<number, string>>();
+  /** Rows added explicitly with the "row" button, even if no cell was typed yet. */
+  private emptyRows = new Set<number>();
   private deleted = new Set<number>();
   /** A save request is in flight: edits are refused so nothing typed meanwhile is lost. */
   private saving = false;
@@ -133,23 +178,39 @@ export class DbSheetController {
     private readonly api: FUniver,
     private readonly options: ControllerOptions,
   ) {
-    const { meta } = options;
+    this.computed = [...(options.computed ?? [])];
+    this.rebuildColumns();
+    this.loadStyles();
+    this.listen();
+  }
+
+  private rebuildColumns(): void {
+    const { meta } = this.options;
     const pk = new Set(meta.primary_key);
-    this.columns = meta.columns.map((info) => {
+    const base: Column[] = meta.columns.map((info) => {
       const numeric = info.category === 'N';
       const pattern = numeric ? numberPattern(info.type) : '@';
       return {
+        name: info.name,
         info,
         numeric,
         locked: !meta.can_update || pk.has(info.name) || info.is_generated,
         base: pattern ? { n: { pattern } } : {},
       };
     });
-    this.listen();
+    this.baseCount = base.length;
+    const computed: Column[] = this.computed.map((column) => ({
+      name: column.name,
+      numeric: false,
+      locked: true,
+      base: {},
+      formula: column.formula,
+    }));
+    this.columns = [...base, ...computed];
   }
 
   get dirty(): boolean {
-    return this.edits.size > 0 || this.added.size > 0 || this.deleted.size > 0;
+    return this.edits.size > 0 || this.added.size > 0 || this.emptyRows.size > 0 || this.deleted.size > 0;
   }
 
   get canEdit(): boolean {
@@ -157,10 +218,22 @@ export class DbSheetController {
     return meta.can_update || meta.can_insert || meta.can_delete;
   }
 
+  get computedColumns(): ComputedColumn[] {
+    return [...this.computed];
+  }
+
+  /** Replace the computed columns and rebuild the sheet. Local edits are discarded. */
+  async setComputed(columns: ComputedColumn[]): Promise<boolean> {
+    this.computed = columns;
+    this.rebuildColumns();
+    return this.load(this.query, this.sheet()?.getVisibleRange()?.startRow ?? 0);
+  }
+
   dispose(): void {
     this.generation += 1;
     this.disposers.forEach((d) => d());
     this.disposers = [];
+    this.flushStyles();
   }
 
   // ------------------------------------------------------------------ loading
@@ -212,6 +285,7 @@ export class DbSheetController {
     this.keys.clear();
     this.edits.clear();
     this.added.clear();
+    this.emptyRows.clear();
     this.deleted.clear();
   }
 
@@ -232,7 +306,7 @@ export class DbSheetController {
 
     const cellData: Record<number, Record<number, ICellData>> = {};
     firstRows.forEach((row, r) => {
-      cellData[r] = this.rowCells(row);
+      cellData[r] = this.rowCells(row, r);
       this.remember(r, row);
     });
     this.loaded.add(0);
@@ -240,12 +314,12 @@ export class DbSheetController {
     const columnData: Record<number, { w: number }> = {};
     this.columns.forEach((col, c) => {
       const sample = firstRows.slice(0, 200).reduce((max, row) => Math.max(max, (row[c] ?? '').length), 0);
-      const chars = Math.max(col.info.name.length + 2, Math.min(sample, 40));
+      const chars = Math.max(col.name.length + 2, Math.min(sample, 40));
       columnData[c] = { w: Math.max(72, Math.min(360, chars * 8 + 24)) };
     });
 
-    const dataValidation = this.columns.flatMap((col, c) => {
-      const values = col.info.enum_values ?? (col.info.category === 'B' ? ['true', 'false'] : null);
+    const dataValidation = this.columns.slice(0, this.baseCount).flatMap((col, c) => {
+      const values = col.info?.enum_values ?? (col.info?.category === 'B' ? ['true', 'false'] : null);
       if (!values) return [];
       return [
         {
@@ -292,9 +366,12 @@ export class DbSheetController {
     const pk = new Set(this.options.meta.primary_key);
     const columnsCfg: Record<number, string | { text: string; fontColor?: string }> = {};
     this.columns.forEach((col, c) => {
-      columnsCfg[c] = pk.has(col.info.name) ? { text: col.info.name, fontColor: '#A78BFA' } : col.info.name;
+      if (col.formula) columnsCfg[c] = { text: `ƒ ${col.name}`, fontColor: '#A78BFA' };
+      else if (pk.has(col.name)) columnsCfg[c] = { text: col.name, fontColor: '#A78BFA' };
+      else columnsCfg[c] = col.name;
     });
     this.applyHeaders(columnsCfg, this.unitId);
+    this.fillComputedRows();
   }
 
   /** Column titles need the sheet renderer, which appears a few frames after creation. */
@@ -307,26 +384,81 @@ export class DbSheetController {
     }
   }
 
-  private rowCells(row: Text[], extra?: IStyleData): Record<number, ICellData> {
+  private rowCells(row: Text[], r: number, extra?: IStyleData): Record<number, ICellData> {
     const cells: Record<number, ICellData> = {};
     this.columns.forEach((col, c) => {
-      cells[c] = this.cellFor(col, row[c] ?? null, extra);
+      if (col.formula) cells[c] = this.computedCell(col, r, extra);
+      else cells[c] = this.cellFor(col, row[c] ?? null, r, extra);
     });
     return cells;
   }
 
-  private cellFor(col: Column, text: Text, extra?: IStyleData): ICellData {
-    const s = { ...col.base, ...extra };
+  private styleOf(col: Column, r: number, extra?: IStyleData): IStyleData {
+    return { ...col.base, ...(this.styles.get(styleKey(r, this.columns.indexOf(col))) ?? {}), ...extra };
+  }
+
+  private cellFor(col: Column, text: Text, r: number, extra?: IStyleData): ICellData {
+    const s = this.styleOf(col, r, extra);
     if (text === null || text === '') return { v: null, s } as ICellData;
     if (col.numeric && isSafeNumber(text)) return { v: Number(text), t: 2, s };
     return { v: text, t: 1, s };
+  }
+
+  private computedCell(col: Column, r: number, extra?: IStyleData): ICellData {
+    const formula = shiftFormula(col.formula ?? '=', r);
+    const value = evaluateFormula(col.formula ?? '', { values: this.currentValues(r), row: r });
+    const s = this.styleOf(col, r, extra);
+    if (value === null || value === undefined || value === '') return { v: null, f: formula, s };
+    if (typeof value === 'number') return { v: value, t: 2, f: formula, s };
+    if (typeof value === 'boolean') return { v: value ? 1 : 0, t: 2, f: formula, s };
+    return { v: String(value), t: 1, f: formula, s };
+  }
+
+  /** Current text of the base columns of a row, used to evaluate computed columns. */
+  private currentValues(r: number): Array<string | null> {
+    const values: Array<string | null> = [];
+    for (let c = 0; c < this.baseCount; c += 1) {
+      const edited = this.edits.get(r)?.get(c);
+      if (edited !== undefined) {
+        values.push(edited);
+        continue;
+      }
+      const added = this.added.get(r)?.get(c);
+      if (added !== undefined) {
+        values.push(added);
+        continue;
+      }
+      const shown = this.shown.get(r)?.[c];
+      values.push(shown === undefined || shown === '' ? null : shown);
+    }
+    return values;
+  }
+
+  /**
+   * Formulas are not stored per row: (re)write the computed columns for the rows the user
+   * can reach. Writing them as a mutation also makes Univer evaluate fresh workbooks whose
+   * initial snapshot carries formulas but no cached values.
+   */
+  private fillComputedRows(): void {
+    if (!this.computed.length) return;
+    const sheet = this.sheet();
+    const visibleEnd = sheet?.getVisibleRange()?.endRow ?? BLOCK;
+    const limit = Math.min(this.rowCount, Math.max(this.total, visibleEnd + 300));
+    const cellValue: Record<number, Record<number, ICellData>> = {};
+    for (let r = 0; r < limit; r += 1) {
+      cellValue[r] = {};
+      this.columns.forEach((col, c) => {
+        if (col.formula) cellValue[r][c] = this.computedCell(col, r);
+      });
+    }
+    this.writeCells(cellValue, true);
   }
 
   private remember(r: number, row: Text[]): void {
     this.original.set(r, row);
     this.shown.set(
       r,
-      this.columns.map((col, c) => display(this.cellFor(col, row[c] ?? null).v)),
+      this.columns.map((col, c) => (col.formula ? '' : display(this.cellFor(col, row[c] ?? null, r).v))),
     );
     const { meta } = this.options;
     this.keys.set(
@@ -372,7 +504,7 @@ export class DbSheetController {
       page.rows.forEach((row, i) => {
         const r = start + i;
         if (r >= this.total) return;
-        cellValue[r] = this.rowCells(row);
+        cellValue[r] = this.rowCells(row, r);
         this.remember(r, row);
       });
       this.writeCells(cellValue);
@@ -440,7 +572,7 @@ export class DbSheetController {
 
   /** Shrink the sheet to the data plus the blank rows for new ones. */
   private fitRowCount(): void {
-    const lastNew = Math.max(-1, ...this.added.keys());
+    const lastNew = Math.max(-1, ...this.added.keys(), ...this.emptyRows);
     const wanted = Math.max(this.total, lastNew + 1) + (this.options.meta.can_insert ? NEW_ROWS_BUFFER : 0);
     if (wanted >= this.rowCount) return;
     this.rowCount = Math.max(wanted, 1);
@@ -475,15 +607,47 @@ export class DbSheetController {
       }),
       api.addEvent(api.Event.BeforeCommandExecute, (event) => {
         if (this.internal || event.type !== CommandType.MUTATION) return;
-        const params = (event.params ?? {}) as { unitId?: string; cellValue?: Record<string, Record<string, ICellData | null>> };
+        const params = (event.params ?? {}) as {
+          unitId?: string;
+          cellValue?: Record<string, Record<string, ICellData | null>>;
+          rowCount?: number;
+          trigger?: string;
+        };
         if (params.unitId !== this.unitId) return;
         if (event.id.startsWith('formula.') || event.id.startsWith('doc.')) return;
+
         if (!ALLOWED_MUTATIONS.has(event.id)) {
           event.cancel = true;
           this.notice('Структуру таблицы базы данных здесь изменить нельзя.');
           return;
         }
+        if (event.id === INSERT_ROW) {
+          const range = (params as { range?: { startRow?: number } }).range;
+          const startRow = Number(range?.startRow ?? -1);
+          // Only blank rows below the data may be added: inserting inside the table would
+          // shift rows that exist in the database, and that cannot be saved here.
+          if (!this.options.meta.can_insert || startRow < this.total) {
+            event.cancel = true;
+            this.notice('Строки внутри таблицы здесь вставлять нельзя: добавьте строку под данными.');
+            return;
+          }
+          return;
+        }
+        if (event.id === SET_ROW_COUNT) {
+          const next = Number(params.rowCount ?? 0);
+          // Univer grows the sheet when content is pasted below the last row. Shrinking
+          // would drop rows that are still part of the table view.
+          if (!Number.isFinite(next) || next <= this.rowCount) {
+            event.cancel = true;
+            this.notice('Уменьшить лист нельзя: строки таблицы подгружаются по мере прокрутки.');
+            return;
+          }
+          return;
+        }
         if (event.id === SET_RANGE_VALUES) {
+          // A paste carries its command id in "trigger": Windows line endings arrive as a
+          // trailing space after Univer's HTML conversion, so drop the residue here.
+          if (params.trigger?.includes('paste')) this.trimPastedValues(params.cellValue ?? {});
           const reason = this.checkValues(params.cellValue ?? {});
           if (reason) {
             event.cancel = true;
@@ -492,12 +656,43 @@ export class DbSheetController {
         }
       }),
       api.addEvent(api.Event.CommandExecuted, (event) => {
-        if (this.internal || event.id !== SET_RANGE_VALUES) return;
+        if (this.internal) return;
+        if (event.id === INSERT_ROW) {
+          const params = (event.params ?? {}) as {
+            unitId?: string;
+            range?: { startRow?: number; endRow?: number };
+          };
+          if (params.unitId !== this.unitId) return;
+          const start = Number(params.range?.startRow ?? 0);
+          const end = Number(params.range?.endRow ?? start);
+          const added = Math.max(end - start + 1, 0);
+          if (added > 0 && start >= this.total) {
+            this.rowCount += added;
+            this.stretchValidations();
+            this.fillComputedRows();
+          }
+          return;
+        }
+        if (event.id === SET_ROW_COUNT) {
+          const params = (event.params ?? {}) as { unitId?: string; rowCount?: number };
+          if (params.unitId !== this.unitId) return;
+          const next = Number(params.rowCount ?? 0);
+          if (Number.isFinite(next) && next > this.rowCount) {
+            this.rowCount = next;
+            this.stretchValidations();
+            this.fillComputedRows();
+          }
+          return;
+        }
+        if (event.id !== SET_RANGE_VALUES) return;
         const params = (event.params ?? {}) as { unitId?: string; cellValue?: Record<string, Record<string, unknown>> };
         if (params.unitId !== this.unitId || !params.cellValue) return;
         const touched: Array<[number, number]> = [];
         for (const [row, cols] of Object.entries(params.cellValue)) {
-          for (const col of Object.keys(cols ?? {})) touched.push([Number(row), Number(col)]);
+          for (const [col, cell] of Object.entries(cols ?? {})) {
+            touched.push([Number(row), Number(col)]);
+            this.captureStyle(Number(row), Number(col), cell as ICellData | null);
+          }
         }
         // Run after Univer finished the command: restyling is a separate mutation.
         queueMicrotask(() => this.afterEdit(touched));
@@ -514,20 +709,34 @@ export class DbSheetController {
     if (!col) return 'Вне таблицы.';
     if (this.saving) return 'Идёт сохранение — подождите секунду.';
     if (this.stale) return 'Изменения сохранены, но таблицу не удалось перечитать. Нажмите «Обновить».';
+    if (col.formula) return `Столбец «${col.name}» вычисляется формулой и не записывается в таблицу.`;
     if (r >= this.total) {
       if (!this.totalExact) return 'Конец таблицы ещё загружается — прокрутите ниже.';
       if (!this.options.meta.can_insert) return 'В эту таблицу нельзя добавлять строки.';
-      if (col.info.is_generated) return `Столбец «${col.info.name}» вычисляется базой данных.`;
+      if (col.info?.is_generated) return `Столбец «${col.name}» вычисляется базой данных.`;
       return null;
     }
     if (!this.loaded.has(Math.floor(r / BLOCK))) return 'Строки ещё загружаются.';
     if (this.deleted.has(r)) return 'Строка помечена на удаление.';
     if (col.locked) {
       if (!this.options.meta.can_update) return 'Таблицу нельзя редактировать.';
-      if (col.info.is_generated) return `Столбец «${col.info.name}» вычисляется базой данных.`;
-      return `Столбец «${col.info.name}» входит в первичный ключ и не редактируется.`;
+      if (col.info?.is_generated) return `Столбец «${col.name}» вычисляется базой данных.`;
+      return `Столбец «${col.name}» входит в первичный ключ и не редактируется.`;
     }
     return null;
+  }
+
+  /** Strip the "\r" residue of Windows line endings from values a paste is about to write. */
+  private trimPastedValues(cellValue: Record<string, Record<string, ICellData | null>>): void {
+    for (const cols of Object.values(cellValue)) {
+      for (const cell of Object.values(cols ?? {})) {
+        if (!cell || typeof cell !== 'object') continue;
+        const value = (cell as { v?: unknown }).v;
+        if (typeof value === 'string' && value !== value.replace(/[ \t\r\n]+$/, '')) {
+          (cell as { v?: unknown }).v = value.replace(/[ \t\r\n]+$/, '');
+        }
+      }
+    }
   }
 
   private checkValues(cellValue: Record<string, Record<string, ICellData | null>>): string | null {
@@ -535,7 +744,7 @@ export class DbSheetController {
       for (const [col, cell] of Object.entries(cols ?? {})) {
         const changesValue = cell === null || 'v' in cell || 'p' in cell || 'f' in cell || 'si' in cell;
         if (!changesValue) continue;
-        if (cell && (cell.f || cell.si)) return 'Формулы в таблицах базы данных не поддерживаются.';
+        if (cell && (cell.f || cell.si)) return 'Формулы можно задать только в вычисляемом столбце.';
         const reason = this.lockReason(Number(row), Number(col));
         if (reason) return reason;
       }
@@ -548,7 +757,7 @@ export class DbSheetController {
     if (!sheet) return;
     const rows = new Set<number>();
     for (const [r, c] of touched) {
-      if (!this.columns[c]) continue;
+      if (c >= this.baseCount) continue;
       const current = display(sheet.getRange(r, c).getValue());
       if (r < this.total) {
         const shown = this.shown.get(r)?.[c];
@@ -575,7 +784,7 @@ export class DbSheetController {
   /** Keep blank rows available below the last new row. */
   private growNewRows(): void {
     if (!this.options.meta.can_insert) return;
-    const last = Math.max(this.total - 1, ...this.added.keys());
+    const last = Math.max(this.total - 1, ...this.added.keys(), ...this.emptyRows);
     this.setRowCount(last + 1 + NEW_ROWS_BUFFER);
   }
 
@@ -586,31 +795,44 @@ export class DbSheetController {
     this.internal = true;
     try {
       this.api.syncExecuteCommand(SET_ROW_COUNT, { unitId: this.unitId, subUnitId: SHEET_ID, rowCount: count });
-      const sheet = this.sheet();
-      for (const rule of sheet?.getDataValidations() ?? []) {
-        // Rules are created per column with uid `dv-<column>` (see build()).
-        const column = Number(/^dv-(\d+)$/.exec(rule.rule.uid)?.[1]);
-        if (sheet && Number.isInteger(column)) rule.setRanges([sheet.getRange(0, column, count, 1)]);
-      }
+      this.stretchValidations();
+      this.fillComputedRows();
     } finally {
       this.internal = false;
     }
   }
 
+  /** Univer clips data-validation ranges to the sheet size, so stretch them on growth. */
+  private stretchValidations(): void {
+    const sheet = this.sheet();
+    if (!sheet) return;
+    for (const rule of sheet.getDataValidations()) {
+      // Rules are created per column with uid `dv-<column>` (see build()).
+      const column = Number(/^dv-(\d+)$/.exec(rule.rule.uid)?.[1]);
+      if (Number.isInteger(column)) rule.setRanges([sheet.getRange(0, column, this.rowCount, 1)]);
+    }
+  }
+
   private styleFor(r: number, c: number): IStyleData {
     const base = this.columns[c].base;
-    if (r >= this.total) return this.added.has(r) ? { ...base, ...INSERTED } : base;
-    if (this.deleted.has(r)) return { ...base, ...DELETED };
-    if (this.edits.get(r)?.has(c)) return { ...base, ...EDITED };
-    return base;
+    const custom = this.styles.get(styleKey(r, c)) ?? {};
+    if (r >= this.total) {
+      return this.added.has(r) || this.emptyRows.has(r) ? { ...base, ...custom, ...INSERTED } : { ...base, ...custom };
+    }
+    if (this.deleted.has(r)) return { ...base, ...custom, ...DELETED };
+    if (this.edits.get(r)?.has(c)) return { ...base, ...custom, ...EDITED };
+    return { ...base, ...custom };
   }
 
   private restyle(rows: Iterable<number>): void {
     const cellValue: Record<number, Record<number, ICellData>> = {};
     for (const r of rows) {
       cellValue[r] = {};
-      this.columns.forEach((_, c) => {
-        cellValue[r][c] = { s: this.styleFor(r, c) };
+      this.columns.forEach((col, c) => {
+        // Restyling must not drop the formulas or stale values of computed columns.
+        cellValue[r][c] = col.formula
+          ? { ...this.computedCell(col, r), s: this.styleFor(r, c) }
+          : { s: this.styleFor(r, c) };
       });
     }
     this.writeCells(cellValue, true);
@@ -647,7 +869,7 @@ export class DbSheetController {
     for (let r = start; r <= Math.min(end, this.rowCount - 1); r += 1) {
       if (r < this.total) {
         if (this.loaded.has(Math.floor(r / BLOCK))) existing.push(r);
-      } else if (this.added.has(r)) {
+      } else if (this.added.has(r) || this.emptyRows.has(r)) {
         fresh.push(r);
       }
     }
@@ -664,44 +886,96 @@ export class DbSheetController {
     const clear: Record<number, Record<number, ICellData>> = {};
     for (const r of fresh) {
       this.added.delete(r);
-      clear[r] = this.rowCells([]);
+      this.emptyRows.delete(r);
+      clear[r] = this.rowCells([], r);
     }
     this.writeCells(clear, true);
     this.restyle([...existing, ...fresh]);
     this.emit();
   }
 
-  /** Select the first blank row below the data for typing a new row. */
-  focusNewRow(): void {
+  /** Add a row below the data (even an empty one) and put the cursor into it. */
+  async addRow(): Promise<void> {
     const sheet = this.sheet();
     if (!sheet || !this.options.meta.can_insert) return;
     if (!this.totalExact) {
       // New rows go after the real end; find it first, then come back here.
       this.notice('Ищу конец таблицы…');
-      void this.seekEnd().then((found) => {
-        if (found) this.focusNewRow();
-      });
+      const found = await this.seekEnd();
+      if (found) await this.addRow();
       return;
     }
     let r = this.total;
-    while (this.added.has(r)) r += 1;
+    while (this.added.has(r) || this.emptyRows.has(r)) r += 1;
+    this.emptyRows.add(r);
     this.growNewRowsTo(r);
+    this.restyle([r]);
     const c = Math.max(
       0,
-      this.columns.findIndex((col) => !col.info.is_generated && !(col.info.is_identity || col.info.has_default)),
+      this.columns.slice(0, this.baseCount).findIndex(
+        (col) => !col.info?.is_generated && !(col.info?.is_identity || col.info?.has_default),
+      ),
     );
     sheet.scrollToCell(r, 0);
-    sheet.getRange(r, c).activate();
+    sheet.getRange(r, Math.min(c, Math.max(this.baseCount - 1, 0))).activate();
+    this.emit();
   }
 
   private growNewRowsTo(r: number): void {
     this.setRowCount(r + NEW_ROWS_BUFFER);
   }
 
+  // ------------------------------------------------------------------ formatting
+
+  private storageKey(): string {
+    const { connectionId, schema, table } = this.options;
+    return `thule.db.styles:${connectionId}:${schema}.${table}`;
+  }
+
+  private loadStyles(): void {
+    try {
+      const raw = localStorage.getItem(this.storageKey());
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, IStyleData>;
+      for (const [key, style] of Object.entries(parsed)) {
+        if (style && typeof style === 'object') this.styles.set(key, style);
+      }
+    } catch {
+      // A corrupt setting must not break the table.
+    }
+  }
+
+  /** Remember formatting the user applied to a cell (style-only change). */
+  private captureStyle(row: number, column: number, cell: ICellData | null): void {
+    const key = styleKey(row, column);
+    if (!cell) return;
+    const hasValue = 'v' in cell || 'p' in cell || 'f' in cell || 'si' in cell;
+    if (hasValue) return;
+    if (cell.s === null || cell.s === undefined) this.styles.delete(key);
+    else if (typeof cell.s === 'object') this.styles.set(key, cell.s as IStyleData);
+    this.scheduleStyleFlush();
+  }
+
+  private scheduleStyleFlush(): void {
+    window.clearTimeout(this.styleTimer);
+    this.styleTimer = window.setTimeout(() => this.flushStyles(), 600);
+  }
+
+  private flushStyles(): void {
+    window.clearTimeout(this.styleTimer);
+    try {
+      const entries = [...this.styles.entries()];
+      if (entries.length) localStorage.setItem(this.storageKey(), JSON.stringify(Object.fromEntries(entries)));
+      else localStorage.removeItem(this.storageKey());
+    } catch {
+      // Storage can be full or disabled; formatting is a convenience, not data.
+    }
+  }
+
   // ------------------------------------------------------------------ saving
 
   private normalize(col: Column, value: string): Text {
-    return value === '' && !col.info.not_null ? null : value;
+    return value === '' && !col.info?.not_null ? null : value;
   }
 
   private collect(): { changes: DbChanges; updateRows: number[]; insertRows: number[]; deleteRows: number[] } {
@@ -715,8 +989,8 @@ export class DbSheetController {
       const expected: Record<string, Text> = {};
       for (const [c, value] of cells) {
         const col = this.columns[c];
-        values[col.info.name] = this.normalize(col, value);
-        expected[col.info.name] = this.original.get(r)?.[c] ?? null;
+        values[col.name] = this.normalize(col, value);
+        expected[col.name] = this.original.get(r)?.[c] ?? null;
       }
       changes.updates.push({ pk: this.keys.get(r) ?? {}, values, expected });
       updateRows.push(r);
@@ -724,13 +998,19 @@ export class DbSheetController {
     for (const r of [...this.deleted].sort((a, b) => a - b)) {
       // The whole row as loaded: it is deleted only if nobody changed it since.
       const row = this.original.get(r) ?? [];
-      const expected = Object.fromEntries(this.columns.map((col, c) => [col.info.name, row[c] ?? null]));
+      const expected = Object.fromEntries(
+        this.columns.slice(0, this.baseCount).map((col, c) => [col.name, row[c] ?? null]),
+      );
       changes.deletes.push({ pk: this.keys.get(r) ?? {}, expected });
       deleteRows.push(r);
     }
-    for (const r of [...this.added.keys()].sort((a, b) => a - b)) {
+    const newRows = new Set([...this.added.keys(), ...this.emptyRows]);
+    for (const r of [...newRows].sort((a, b) => a - b)) {
       const values: Record<string, Text> = {};
-      for (const [c, value] of this.added.get(r) ?? []) values[this.columns[c].info.name] = value;
+      for (const [c, value] of this.added.get(r) ?? []) {
+        if (c >= this.baseCount) continue;
+        values[this.columns[c].name] = value;
+      }
       changes.inserts.push({ values });
       insertRows.push(r);
     }
@@ -767,6 +1047,7 @@ export class DbSheetController {
       // reload can never send them twice. Row positions change, so reload the window.
       this.edits.clear();
       this.added.clear();
+      this.emptyRows.clear();
       this.deleted.clear();
       this.stale = true;
       this.emit();
@@ -790,7 +1071,7 @@ export class DbSheetController {
       if (!row) return;
       this.edits.delete(r);
       this.remember(r, row);
-      cellValue[r] = this.rowCells(row);
+      cellValue[r] = this.rowCells(row, r);
     });
     this.writeCells(cellValue, true);
     this.emit();
@@ -842,7 +1123,11 @@ export class DbSheetController {
       // If the row moved (sort or filter no longer match), show what was loaded before.
       const values = sameRow ? row : (this.original.get(r) ?? []);
       if (sameRow) this.remember(r, row);
-      this.writeCells({ [r]: this.rowCells(values, this.deleted.has(r) ? DELETED : undefined) }, true);
+      const cells: Record<number, ICellData> = {};
+      this.columns.slice(0, this.baseCount).forEach((col, c) => {
+        cells[c] = this.cellFor(col, values[c] ?? null, r, this.deleted.has(r) ? DELETED : undefined);
+      });
+      this.writeCells({ [r]: cells }, true);
       this.emit();
     });
     this.restyle([r]);
@@ -863,7 +1148,7 @@ export class DbSheetController {
       totalExact: this.totalExact,
       truncated: this.truncated,
       edited: [...this.edits.keys()].filter((r) => !this.deleted.has(r)).length,
-      inserted: this.added.size,
+      inserted: new Set([...this.added.keys(), ...this.emptyRows]).size,
       deleted: this.deleted.size,
     });
   }
