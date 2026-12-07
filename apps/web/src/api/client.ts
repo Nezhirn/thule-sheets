@@ -300,6 +300,7 @@ export const api = {
   logout: () => request<void>('POST', '/auth/logout'),
 
   workspaces: () => request<Workspace[]>('GET', '/workspaces'),
+  deleteWorkspace: (workspaceId: string) => request<void>('DELETE', `/workspaces/${workspaceId}`),
   createWorkspace: (name: string, icon = 'folder') =>
     request<Workspace>('POST', '/workspaces', { name, icon }),
   /** Null falls back to the personal workspace. */
