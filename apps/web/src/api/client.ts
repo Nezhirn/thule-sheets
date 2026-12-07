@@ -270,7 +270,6 @@ export const api = {
     request<Workspace>('POST', '/workspaces', { name, icon }),
   updateWorkspace: (id: string, name: string, icon: string) =>
     request<Workspace>('PATCH', `/workspaces/${id}`, { name, icon }),
-  deleteWorkspace: (id: string) => request<void>('DELETE', `/workspaces/${id}`),
 
   workbooks: (params: { view?: string; workspace_id?: string; q?: string }) =>
     request<WorkbookItem[]>('GET', `/workbooks${query(params)}`),
