@@ -1,8 +1,11 @@
+import asyncio
+
 import asyncpg
 import httpx
 import pytest
 
 from app.config import get_settings
+from app.main import app
 from tests.conftest import RAW_DSN, personal_workspace, register
 
 DEMO_SQL = """
@@ -35,9 +38,15 @@ async def demo_db() -> None:
     await conn.close()
 
 
-async def _connection(client: httpx.AsyncClient, read_only: bool = False) -> str:
+async def _connection(
+    client: httpx.AsyncClient, read_only: bool = False, *, shared: bool = False
+) -> str:
     await register(client, "db@example.com")
-    ws = await personal_workspace(client)
+    if shared:
+        workspaces = (await client.get("/api/workspaces")).json()
+        ws = next(w["id"] for w in workspaces if not w["is_personal"])
+    else:
+        ws = await personal_workspace(client)
     body = {
         "workspace_id": ws,
         "name": "Тестовая",
@@ -55,6 +64,62 @@ async def _connection(client: httpx.AsyncClient, read_only: bool = False) -> str
     assert r.status_code == 201, r.text
     assert "password" not in r.json()
     return r.json()["id"]
+
+
+async def test_personal_table_formats_are_scoped_and_update_by_cell(
+    client: httpx.AsyncClient, demo_db: None
+) -> None:
+    cid = await _connection(client, read_only=True, shared=True)
+    path = f"/api/connections/{cid}/schemas/demo/tables/orders/formats"
+    key = "a" * 64
+    names = {"row_keys": [key]}
+    amount = {"row_key": key, "column_name": "amount", "style": {"n": {"pattern": "0.00"}}}
+    note = {"row_key": key, "column_name": "note", "style": {"bl": 1}}
+    responses = await asyncio.gather(
+        client.patch(path, json={"cells": [amount]}),
+        client.patch(path, json={"cells": [note]}),
+    )
+    assert [r.status_code for r in responses] == [204, 204]
+    saved = (await client.post(f"{path}/read", json=names)).json()
+    assert sorted(saved, key=lambda cell: cell["column_name"]) == [amount, note]
+    assert (await client.post(f"{path}/read", json={"row_keys": ["b" * 64]})).json() == []
+    assert (await client.post(f"{path}/read", json={"row_keys": ["raw-id"]})).status_code == 422
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=client.base_url
+    ) as other:
+        email = "other@example.com"
+        await register(other, email)
+        assert (await other.post(f"{path}/read", json=names)).status_code == 404
+        assert (await other.patch(path, json={"cells": [note]})).status_code == 404
+        workspaces = (await client.get("/api/workspaces")).json()
+        workspace_id = next(w["id"] for w in workspaces if not w["is_personal"])
+        added = await client.put(
+            f"/api/workspaces/{workspace_id}/members", json={"email": email, "role": "viewer"}
+        )
+        assert added.status_code == 200
+        assert (await other.post(f"{path}/read", json=names)).json() == []
+        assert (await other.patch(path, json={"cells": [note]})).status_code == 204
+
+    cleared = await client.patch(path, json={"cells": [{**note, "style": None}]})
+    assert cleared.status_code == 204
+    legacy = [
+        {**amount, "style": {"n": {"pattern": "0%"}}},
+        note,
+        {"row_key": key, "column_name": "status", "style": {"it": 1}},
+    ]
+    assert (
+        await client.patch(path, json={"cells": legacy, "import_legacy": True})
+    ).status_code == 204
+    saved = (await client.post(f"{path}/read", json=names)).json()
+    assert sorted(saved, key=lambda cell: cell["column_name"]) == [amount, legacy[2]]
+
+    assert (await client.delete(f"/api/connections/{cid}")).status_code == 204
+    db = await asyncpg.connect(RAW_DSN)
+    try:
+        assert await db.fetchval("SELECT count(*) FROM db_cell_formats") == 0
+    finally:
+        await db.close()
 
 
 async def test_browse_and_page(client: httpx.AsyncClient, demo_db: None) -> None:

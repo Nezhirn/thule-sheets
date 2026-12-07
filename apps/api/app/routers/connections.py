@@ -1,18 +1,20 @@
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import asyncpg
-from fastapi import APIRouter, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Path, Query, status
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 
 from app.config import get_settings
-from app.deps import CurrentUser, SessionDep, require_workspace_role
-from app.models import AuditLog, DbConnection, Role, User, WorkspaceMember
+from app.deps import CurrentUser, SessionDep, require_workspace_role, workspace_role
+from app.models import AuditLog, DbCellFormat, DbConnection, Role, User, WorkspaceMember
 from app.pg import catalog
 from app.pg.pools import (
     SSL_MODES,
@@ -78,6 +80,35 @@ class RowsQuery(BaseModel):
     limit: int = Field(default=200, ge=1)
     filters: list[catalog.FilterIn] = Field(default_factory=list, max_length=20)
     sort: list[catalog.SortIn] = Field(default_factory=list, max_length=5)
+
+
+FormatRowKey = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+FormatIdentifier = Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[^\x00]+$")]
+
+
+class TableFormatsQuery(BaseModel):
+    row_keys: list[FormatRowKey] = Field(max_length=500)
+
+
+class CellFormat(BaseModel):
+    row_key: FormatRowKey
+    column_name: str = Field(min_length=1, max_length=128, pattern=r"^[^\x00]+$")
+    style: dict[str, Any] | None
+
+    @field_validator("style")
+    @classmethod
+    def bounded_style(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(encoded) > 4096 or b"\\u0000" in encoded:
+            raise ValueError("Invalid cell style")
+        return value or None
+
+
+class TableFormatsPatch(BaseModel):
+    cells: list[CellFormat] = Field(min_length=1, max_length=500)
+    import_legacy: bool = False
 
 
 class UpdateRowsIn(BaseModel):
@@ -311,7 +342,8 @@ async def get_table(
             info = await catalog.table_info(db, schema, table)
         except Exception as exc:
             raise _db_error(exc) from exc
-    editable = info.editable and not conn.read_only
+    role = await workspace_role(session, conn.workspace_id, user.id)
+    editable = info.editable and not conn.read_only and role in (Role.owner, Role.editor)
     return {
         "schema": info.schema,
         "name": info.name,
@@ -323,7 +355,7 @@ async def get_table(
         "can_update": editable and info.can_update,
         "can_insert": editable and info.can_insert,
         "can_delete": editable and info.can_delete,
-        "read_only_reason": _read_only_reason(conn, info),
+        "read_only_reason": "workspace" if role == Role.viewer else _read_only_reason(conn, info),
     }
 
 
@@ -356,6 +388,73 @@ async def get_rows(
             )
         except Exception as exc:
             raise _db_error(exc) from exc
+
+
+# ------------------------------------------------------------------ personal table formatting
+
+
+@router.post("/{connection_id}/schemas/{schema}/tables/{table}/formats/read")
+async def read_table_formats(
+    connection_id: uuid.UUID,
+    schema: FormatIdentifier,
+    table: FormatIdentifier,
+    query: TableFormatsQuery,
+    user: CurrentUser,
+    session: SessionDep,
+) -> list[CellFormat]:
+    await _get_connection(session, connection_id, user, Role.viewer)
+    rows = await session.scalars(
+        select(DbCellFormat)
+        .filter_by(
+            connection_id=connection_id, user_id=user.id, schema_name=schema, table_name=table
+        )
+        .where(DbCellFormat.row_key.in_(query.row_keys), DbCellFormat.style.is_not(None))
+    )
+    return [
+        CellFormat(row_key=row.row_key, column_name=row.column_name, style=row.style)
+        for row in rows
+    ]
+
+
+@router.patch(
+    "/{connection_id}/schemas/{schema}/tables/{table}/formats",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def save_table_formats(
+    connection_id: uuid.UUID,
+    schema: FormatIdentifier,
+    table: FormatIdentifier,
+    data: TableFormatsPatch,
+    user: CurrentUser,
+    session: SessionDep,
+) -> None:
+    await _get_connection(session, connection_id, user, Role.viewer)
+    # One value per cell and a consistent lock order for overlapping batches.
+    styles = {(cell.row_key, cell.column_name): cell.style for cell in data.cells}
+    statement = insert(DbCellFormat).values([
+        {
+            "connection_id": connection_id,
+            "user_id": user.id,
+            "schema_name": schema,
+            "table_name": table,
+            "row_key": row_key,
+            "column_name": column_name,
+            "style": style,
+        }
+        for (row_key, column_name), style in sorted(styles.items())
+    ])
+    if data.import_legacy:
+        statement = statement.on_conflict_do_nothing()
+    else:
+        statement = statement.on_conflict_do_update(
+            index_elements=[
+                DbCellFormat.connection_id, DbCellFormat.user_id, DbCellFormat.schema_name,
+                DbCellFormat.table_name, DbCellFormat.row_key, DbCellFormat.column_name,
+            ],
+            set_={"style": statement.excluded.style},
+        )
+    await session.execute(statement)
+    await session.commit()
 
 
 # ------------------------------------------------------------------ editing

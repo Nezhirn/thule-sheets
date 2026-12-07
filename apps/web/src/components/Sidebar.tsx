@@ -37,10 +37,10 @@ import {
   MenuLabel,
   MenuSeparator,
   MenuTrigger,
-  Select,
   Tooltip,
   useToast,
 } from './ui';
+import { WorkspaceIconSelect } from './WorkspaceIconSelect';
 
 const COLLAPSED_KEY = 'thule.sidebar.collapsed';
 
@@ -296,6 +296,11 @@ export function Sidebar() {
         <MenuContent>
           <MenuLabel>{user?.email}</MenuLabel>
           <MenuSeparator />
+          {collapsed && (
+            <MenuItem icon={<Plus className="size-4" />} onSelect={() => setCreating(true)}>
+              Новое рабочее пространство
+            </MenuItem>
+          )}
           <MenuItem icon={<Database className="size-4" />} onSelect={() => navigate('/db')}>
             Подключения к БД
           </MenuItem>
@@ -324,14 +329,7 @@ export function Sidebar() {
           <Field label="Название">
             <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Проекты" />
           </Field>
-          <Field label="Иконка">
-            <Select value={icon} onChange={(e) => setIcon(e.target.value)}>
-              <option value="folder">Папка</option>
-              <option value="briefcase">Портфель</option>
-              <option value="chart">График</option>
-              <option value="education">Учёба</option>
-            </Select>
-          </Field>
+          <WorkspaceIconSelect value={icon} onChange={setIcon} />
         </div>
       </Dialog>
     </aside>

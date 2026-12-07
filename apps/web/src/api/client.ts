@@ -1,3 +1,5 @@
+import type { IStyleData } from '@univerjs/core';
+
 export type Role = 'owner' | 'editor' | 'viewer';
 
 export interface User {
@@ -130,7 +132,7 @@ export interface DbTableInfo {
   can_update: boolean;
   can_insert: boolean;
   can_delete: boolean;
-  read_only_reason: 'connection' | 'not_a_table' | 'no_primary_key' | null;
+  read_only_reason: 'connection' | 'not_a_table' | 'no_primary_key' | 'workspace' | null;
 }
 
 export type FilterOp =
@@ -160,6 +162,12 @@ export interface RowsPage {
 }
 
 export type RowKey = Record<string, string | null>;
+
+export interface DbCellFormat {
+  row_key: string;
+  column_name: string;
+  style: IStyleData | null;
+}
 
 export interface DbChanges {
   updates: Array<{ pk: RowKey; values: Record<string, string | null>; expected: Record<string, string | null> }>;
@@ -260,6 +268,9 @@ export const api = {
   deleteWorkspace: (workspaceId: string) => request<void>('DELETE', `/workspaces/${workspaceId}`),
   createWorkspace: (name: string, icon = 'folder') =>
     request<Workspace>('POST', '/workspaces', { name, icon }),
+  updateWorkspace: (id: string, name: string, icon: string) =>
+    request<Workspace>('PATCH', `/workspaces/${id}`, { name, icon }),
+  deleteWorkspace: (id: string) => request<void>('DELETE', `/workspaces/${id}`),
 
   workbooks: (params: { view?: string; workspace_id?: string; q?: string }) =>
     request<WorkbookItem[]>('GET', `/workbooks${query(params)}`),
@@ -316,6 +327,18 @@ export const api = {
     request<DbTableInfo>('GET', `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}`),
   rows: (id: string, schema: string, table: string, body: RowsRequest) =>
     request<RowsPage>('POST', `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/rows`, body),
+  tableFormats: (id: string, schema: string, table: string, row_keys: string[]) =>
+    request<DbCellFormat[]>(
+      'POST',
+      `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/formats/read`,
+      { row_keys },
+    ),
+  saveTableFormats: (id: string, schema: string, table: string, cells: DbCellFormat[], import_legacy = false) =>
+    request<void>(
+      'PATCH',
+      `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/formats`,
+      { cells, import_legacy },
+    ),
   updateRows: (
     id: string,
     schema: string,

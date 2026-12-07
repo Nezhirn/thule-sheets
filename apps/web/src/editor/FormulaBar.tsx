@@ -1,25 +1,32 @@
+import { deserializeRangeWithSheet } from '@univerjs/engine-formula';
 import { ChevronDown, FunctionSquare } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
 import { commitInput, type SelectionState } from './actions';
+import { revealCell, type Worksheet } from './sheetCapacity';
 import type { FUniver } from './univer';
 
 export function FormulaBar({
   api,
   selection,
   readOnly,
+  onCommit,
+  onJump,
 }: {
   api: FUniver | null;
   selection: SelectionState;
   readOnly: boolean;
+  onCommit?: (text: string) => void;
+  onJump?: (sheet: Worksheet, row: number, column: number) => void;
 }) {
   const [draft, setDraft] = useState(selection.input);
   const [address, setAddress] = useState(selection.address);
   const editing = useRef(false);
+  const editingAddress = useRef(false);
 
   useEffect(() => {
     if (!editing.current) setDraft(selection.input);
-    setAddress(selection.address);
+    if (!editingAddress.current) setAddress(selection.address);
   }, [selection.input, selection.address]);
 
   function jump() {
@@ -32,11 +39,18 @@ export function FormulaBar({
     }
     const sheet = match[1] ? workbook.getSheetByName(match[1]) : workbook.getActiveSheet();
     if (!sheet) return;
-    workbook.setActiveSheet(sheet);
-    const range = sheet.getRange(match[2].toUpperCase());
-    range.activate();
+    const ref = match[2].toUpperCase();
+    const { range } = deserializeRangeWithSheet(ref);
+    onJump?.(sheet, range.endRow, range.endColumn);
+    if (range.startRow < 0 || range.startColumn < 0 ||
+        range.endRow >= sheet.getMaxRows() || range.endColumn >= sheet.getMaxColumns()) {
+      setAddress(selection.address);
+      return;
+    }
+    if (sheet.getSheetId() !== workbook.getActiveSheet().getSheetId()) workbook.setActiveSheet(sheet);
+    sheet.getRange(ref).activate();
     // activate() selects without scrolling; bring the target into view.
-    sheet.scrollToCell(range.getRow(), range.getColumn());
+    void revealCell(api, sheet, range.startRow, range.startColumn);
   }
 
   return (
@@ -44,12 +58,21 @@ export function FormulaBar({
       <label className="flex w-36 items-center gap-1 rounded-[10px] bg-white/[0.03] px-3 hairline focus-within:border-accent/60">
         <input
           value={address}
-          onChange={(e) => setAddress(e.target.value)}
+          onChange={(e) => {
+            editingAddress.current = true;
+            setAddress(e.target.value);
+          }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') jump();
+            if (e.key === 'Enter') {
+              editingAddress.current = false;
+              jump();
+            }
             if (e.key === 'Escape') setAddress(selection.address);
           }}
-          onBlur={() => setAddress(selection.address)}
+          onBlur={() => {
+            editingAddress.current = false;
+            setAddress(selection.address);
+          }}
           aria-label="Адрес ячейки"
           className="min-w-0 flex-1 bg-transparent text-[14px] font-medium outline-none"
         />
@@ -70,7 +93,8 @@ export function FormulaBar({
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && api && !readOnly) {
-              commitInput(api, draft);
+              if (onCommit) onCommit(draft);
+              else commitInput(api, draft);
               editing.current = false;
               (e.target as HTMLInputElement).blur();
             }

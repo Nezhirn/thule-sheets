@@ -173,6 +173,23 @@ class DbConnection(Base):
     created_at: Mapped[datetime] = _created_at()
 
 
+class DbCellFormat(Base):
+    __tablename__ = "db_cell_formats"
+
+    connection_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("db_connections.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    schema_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    table_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    row_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    column_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    # A cleared style supersedes any legacy copy still stored in another browser.
+    style: Mapped[JSON | None] = mapped_column(JSONB(none_as_null=True))
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (Index("ix_audit_log_target", "target_type", "target_id"),)
@@ -189,6 +206,7 @@ class AuditLog(Base):
 __all__ = [
     "AuditLog",
     "Base",
+    "DbCellFormat",
     "DbConnection",
     "Favorite",
     "RecentView",
