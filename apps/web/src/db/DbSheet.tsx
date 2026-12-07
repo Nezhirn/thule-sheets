@@ -58,6 +58,7 @@ const EMPTY_STATE: SheetState = {
   edited: 0,
   inserted: 0,
   deleted: 0,
+  formatsDirty: false,
 };
 
 export function DbSheet({ connectionId, schema, table }: { connectionId: string; schema: string; table: string }) {
@@ -78,7 +79,8 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
   const [saving, setSaving] = useState(false);
   const [zoom, setZoom] = useState(1);
 
-  const dirty = state.edited + state.inserted + state.deleted > 0;
+  const dataDirty = state.edited + state.inserted + state.deleted > 0;
+  const dirty = dataDirty || state.formatsDirty;
   const [inverted, toggleInverted] = useInversion(univer);
 
   useEffect(() => {
@@ -149,7 +151,7 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
   }
 
   function reload(next: Query = query) {
-    if (dirty && !window.confirm('Несохранённые изменения будут потеряны. Продолжить?')) return false;
+    if (dataDirty && !window.confirm('Несохранённые изменения будут потеряны. Продолжить?')) return false;
     void controller.current?.load(next).then((loaded) => {
       if (loaded) setQuery(next);
     });
@@ -262,11 +264,12 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
                 state.edited && `изменено: ${state.edited}`,
                 state.inserted && `новых: ${state.inserted}`,
                 state.deleted && `к удалению: ${state.deleted}`,
+                state.formatsDirty && 'оформление',
               ]
                 .filter(Boolean)
                 .join(' · ')}
             </span>
-            <Button size="sm" variant="ghost" icon={<Undo2 className="size-4" />} disabled={saving} onClick={() => reload()}>
+            <Button size="sm" variant="ghost" icon={<Undo2 className="size-4" />} disabled={saving || !dataDirty} onClick={() => reload()}>
               Отменить
             </Button>
             <Button size="sm" variant="primary" icon={<Save className="size-4" />} loading={saving} onClick={() => void save()}>

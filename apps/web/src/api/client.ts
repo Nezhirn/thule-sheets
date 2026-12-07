@@ -1,3 +1,5 @@
+import type { IStyleData } from '@univerjs/core';
+
 export type Role = 'owner' | 'editor' | 'viewer';
 
 export interface User {
@@ -161,6 +163,12 @@ export interface RowsPage {
 
 export type RowKey = Record<string, string | null>;
 
+export interface DbCellFormat {
+  row_key: string;
+  column_name: string;
+  style: IStyleData | null;
+}
+
 export interface DbChanges {
   updates: Array<{ pk: RowKey; values: Record<string, string | null>; expected: Record<string, string | null> }>;
   inserts: Array<{ values: Record<string, string | null> }>;
@@ -318,6 +326,18 @@ export const api = {
     request<DbTableInfo>('GET', `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}`),
   rows: (id: string, schema: string, table: string, body: RowsRequest) =>
     request<RowsPage>('POST', `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/rows`, body),
+  tableFormats: (id: string, schema: string, table: string, row_keys: string[]) =>
+    request<DbCellFormat[]>(
+      'POST',
+      `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/formats/read`,
+      { row_keys },
+    ),
+  saveTableFormats: (id: string, schema: string, table: string, cells: DbCellFormat[], import_legacy = false) =>
+    request<void>(
+      'PATCH',
+      `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/formats`,
+      { cells, import_legacy },
+    ),
   updateRows: (
     id: string,
     schema: string,

@@ -65,6 +65,7 @@ export interface SheetState {
   edited: number;
   inserted: number;
   deleted: number;
+  formatsDirty: boolean;
 }
 
 interface Column {
@@ -148,7 +149,12 @@ export class DbSheetController {
   ) {
     const { meta } = options;
     const scope = JSON.stringify([options.userId, options.connectionId, options.schema, options.table, meta.primary_key]);
-    this.formats = new TableFormats(`thule.pg-formats:${scope}`);
+    this.formats = new TableFormats(
+      options,
+      `thule.pg-formats:${scope}`,
+      () => this.emit(),
+      (message) => this.notice(message, 'error'),
+    );
     const pk = new Set(meta.primary_key);
     this.columns = meta.columns.map((info) => {
       const numeric = info.category === 'N';
@@ -164,6 +170,10 @@ export class DbSheetController {
   }
 
   get dirty(): boolean {
+    return this.dataDirty || this.formats.dirty;
+  }
+
+  private get dataDirty(): boolean {
     return this.edits.size > 0 || this.added.size > 0 || this.deleted.size > 0;
   }
 
@@ -174,6 +184,7 @@ export class DbSheetController {
 
   dispose(): void {
     this.generation += 1;
+    this.formats.dispose();
     this.disposers.forEach((d) => d());
     this.disposers = [];
   }
@@ -189,7 +200,7 @@ export class DbSheetController {
     let first;
     try {
       first = await this.fetch(0, query);
-      await this.formats.load(first.rows.map((row) => this.keyOf(row)));
+      if (this.options.meta.primary_key.length) await this.formats.load(first.rows.map((row) => this.keyOf(row)));
     } catch (error) {
       if (generation !== this.generation) return false;
       this.loading = false;
@@ -395,7 +406,7 @@ export class DbSheetController {
     const generation = this.generation;
     try {
       const page = await this.fetch(block);
-      await this.formats.load(page.rows.map((row) => this.keyOf(row)));
+      if (this.options.meta.primary_key.length) await this.formats.load(page.rows.map((row) => this.keyOf(row)));
       if (generation !== this.generation) return false;
       this.loaded.add(block);
       const start = block * BLOCK;
@@ -746,21 +757,20 @@ export class DbSheetController {
     const range = this.sheet()?.getRange(r, c);
     if (!range) return;
     const style = range.getCellStyleData('cell');
+    const format = style && Object.keys(style).length ? style : null;
     const row = this.original.get(r);
-    const key = row ? this.keyOf(row) : undefined;
-    if (key === undefined && (r < this.total || !this.totalExact)) return;
-    const previous = key === undefined ? this.draftFormats.get(r) : this.formats.get(key);
-    let styles = { ...previous };
-    if (style && Object.keys(style).length) {
-      styles = { ...styles, [column.info.name]: style };
-    } else {
-      if (!Object.hasOwn(styles, column.info.name)) return;
+    if (row && this.options.meta.primary_key.length) {
+      this.formats.set(this.keyOf(row), column.info.name, format);
+    } else if (r >= this.total && this.totalExact) {
+      if (format) {
+        this.draftFormats.set(r, { ...this.draftFormats.get(r), [column.info.name]: format });
+        return;
+      }
+      const styles = { ...this.draftFormats.get(r) };
       delete styles[column.info.name];
+      if (Object.keys(styles).length) this.draftFormats.set(r, styles);
+      else this.draftFormats.delete(r);
     }
-    const value = Object.keys(styles).length ? styles : undefined;
-    if (key !== undefined) this.formats.set(key, value);
-    else if (value) this.draftFormats.set(r, value);
-    else this.draftFormats.delete(r);
   }
 
   private rememberNumberFormats(params: FormatRanges): void {
@@ -920,7 +930,7 @@ export class DbSheetController {
 
   async save(): Promise<boolean> {
     if (this.saving || this.pasting || this.loading) return false;
-    if (!this.dirty) return true;
+    if (!this.dataDirty) return this.formats.flush();
     const { changes, updateRows, insertRows, deleteRows } = this.collect();
     if (Object.values(changes).some((rows) => rows.length > MAX_CHANGES)) {
       this.notice(`За одно сохранение можно отправить до ${MAX_CHANGES} изменений каждого типа.`, 'error');
@@ -946,11 +956,17 @@ export class DbSheetController {
     if (insertRows.length || deleteRows.length) {
       for (const r of deleteRows) {
         const row = this.original.get(r);
-        if (row) this.formats.set(this.keyOf(row), undefined);
+        if (!row) continue;
+        const key = this.keyOf(row);
+        for (const column of Object.keys(this.formats.get(key) ?? {})) {
+          this.formats.set(key, column, null);
+        }
       }
       result.inserted.forEach((row, i) => {
-        const style = this.draftFormats.get(insertRows[i]);
-        if (style) this.formats.set(this.keyOf(row), style);
+        const key = this.keyOf(row);
+        for (const [column, style] of Object.entries(this.draftFormats.get(insertRows[i]) ?? {})) {
+          this.formats.set(key, column, style);
+        }
       });
       // The changes are in the database now: forget them before re-reading, so a failed
       // reload can never send them twice. Row positions change, so reload the window.
@@ -969,7 +985,7 @@ export class DbSheetController {
       this.commitUpdates(updateRows, result.updated);
       this.notice(summary, 'success');
     }
-    return true;
+    return this.formats.flush();
   }
 
   private commitUpdates(rows: number[], updated: Text[][]): void {
@@ -1077,6 +1093,7 @@ export class DbSheetController {
       edited: [...this.edits.keys()].filter((r) => !this.deleted.has(r)).length,
       inserted: this.added.size,
       deleted: this.deleted.size,
+      formatsDirty: this.formats.dirty,
     });
   }
 
