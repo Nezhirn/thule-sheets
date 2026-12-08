@@ -3,7 +3,7 @@ import io
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
@@ -35,6 +35,7 @@ from app.services.export import (
     MEDIA_TYPES,
     TableWriter,
     content_disposition,
+    query_writer,
     table_writer,
 )
 
@@ -148,6 +149,10 @@ class ApplyChangesIn(BaseModel):
 class QueryIn(BaseModel):
     sql: str = Field(min_length=1, max_length=100_000)
     limit: int | None = Field(default=None, ge=1)
+
+
+class QueryExportIn(BaseModel):
+    sql: str = Field(min_length=1, max_length=100_000)
 
 
 def _out(conn: DbConnection) -> ConnectionOut:
@@ -443,6 +448,77 @@ async def get_rows(
 
 
 EXPORT_CHUNK = 256 * 1024
+QUERY_SHEET_TITLE = "Результат"
+
+
+class _Export:
+    """One export file; its writer is opened once the columns are known."""
+
+    def __init__(self, fmt: catalog.ExportFormat) -> None:
+        self.fmt = fmt
+        limit = get_settings().db_export_row_limit
+        # An XLSX sheet holds 1,048,576 rows, one of them the header.
+        self.limit = min(limit, EXCEL_ROWS_MAX - 1) if fmt == "xlsx" else limit
+        self.writer: TableWriter | None = None
+
+    def open(self, writer: TableWriter) -> Callable[[list[Any]], Awaitable[None]]:
+        self.writer = writer
+
+        async def write(rows: list[Any]) -> None:
+            await run_in_threadpool(writer.write, rows)
+
+        return write
+
+    async def run(
+        self,
+        conn: DbConnection,
+        read: Callable[[asyncpg.Connection], Awaitable[tuple[int, bool]]],
+    ) -> tuple[IO[bytes], int, bool]:
+        """Read the rows with `read`, then complete the file; a failure drops the file."""
+        try:
+            async with _acquire(conn) as db:
+                try:
+                    count, truncated = await read(db)
+                except Exception as exc:
+                    raise _db_error(exc) from exc
+            assert self.writer is not None
+            file = await run_in_threadpool(self.writer.finish)
+        except BaseException:
+            if self.writer is not None:
+                self.writer.close()
+            raise
+        return file, count, truncated
+
+    def response(
+        self, file: IO[bytes], name: str, count: int, truncated: bool
+    ) -> StreamingResponse:
+        """Send the complete file.
+
+        X-Export-Rows and X-Export-Truncated tell the client how many rows it holds
+        and whether there were more than the export limit.
+        """
+        size = file.seek(0, io.SEEK_END)
+        file.seek(0)
+        return StreamingResponse(
+            _file_chunks(file),
+            media_type=MEDIA_TYPES[self.fmt],
+            headers={
+                "Content-Length": str(size),
+                "Content-Disposition": content_disposition(f"{name}.{self.fmt}"),
+                "X-Export-Rows": str(count),
+                "X-Export-Truncated": "true" if truncated else "false",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
+        )
+
+
+async def _file_chunks(file: IO[bytes]) -> AsyncIterator[bytes]:
+    try:
+        while chunk := await run_in_threadpool(file.read, EXPORT_CHUNK):
+            yield chunk
+    finally:
+        file.close()
 
 
 @router.post("/{connection_id}/schemas/{schema}/tables/{table}/export")
@@ -457,43 +533,24 @@ async def export_table(
 ) -> StreamingResponse:
     """Download all rows the grid shows for these filters and sort as XLSX, CSV or JSON.
 
-    The file is complete before the response starts (see app.services.export). Headers
-    X-Export-Rows and X-Export-Truncated tell the client how many rows it holds and
-    whether the table had more than the export limit.
+    The file is complete before the response starts (see app.services.export).
     """
     conn = await _get_connection(session, connection_id, user, Role.viewer)
-    limit = get_settings().db_export_row_limit
-    if fmt == "xlsx":
-        limit = min(limit, EXCEL_ROWS_MAX - 1)  # the header takes one row
-    writer: TableWriter | None = None
-    try:
-        async with _acquire(conn) as db:
-            try:
-                info = await catalog.table_info(db, schema, table)
-                writer = table_writer(fmt, info.columns, table)
+    export = _Export(fmt)
 
-                async def write(rows: list[Any]) -> None:
-                    assert writer is not None
-                    await run_in_threadpool(writer.write, rows)
+    async def read(db: asyncpg.Connection) -> tuple[int, bool]:
+        info = await catalog.table_info(db, schema, table)
+        return await catalog.export_rows(
+            db,
+            info,
+            fmt=fmt,
+            filters=query.filters,
+            sort=query.sort,
+            limit=export.limit,
+            write=export.open(table_writer(fmt, info.columns, table)),
+        )
 
-                count, truncated = await catalog.export_rows(
-                    db,
-                    info,
-                    fmt=fmt,
-                    filters=query.filters,
-                    sort=query.sort,
-                    limit=limit,
-                    write=write,
-                )
-            except Exception as exc:
-                raise _db_error(exc) from exc
-        file = await run_in_threadpool(writer.finish)
-    except BaseException:
-        if writer is not None:
-            writer.close()
-        raise
-    size = file.seek(0, io.SEEK_END)
-    file.seek(0)
+    file, count, truncated = await export.run(conn, read)
     await _audit(
         session,
         user,
@@ -508,26 +565,7 @@ async def export_table(
             "filters": [f.model_dump() for f in query.filters],
         },
     )
-    return StreamingResponse(
-        _file_chunks(file),
-        media_type=MEDIA_TYPES[fmt],
-        headers={
-            "Content-Length": str(size),
-            "Content-Disposition": content_disposition(f"{table}.{fmt}"),
-            "X-Export-Rows": str(count),
-            "X-Export-Truncated": "true" if truncated else "false",
-            "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "no-store",
-        },
-    )
-
-
-async def _file_chunks(file: IO[bytes]) -> AsyncIterator[bytes]:
-    try:
-        while chunk := await run_in_threadpool(file.read, EXPORT_CHUNK):
-            yield chunk
-    finally:
-        file.close()
+    return export.response(file, table, count, truncated)
 
 
 # ------------------------------------------------------------------ personal table formatting
@@ -762,3 +800,38 @@ async def run_query(
         {"sql": data.sql[:2000], "rows": len(result["rows"]), "truncated": result["truncated"]},
     )
     return result
+
+
+@router.post("/{connection_id}/query/export")
+async def export_query(
+    connection_id: uuid.UUID,
+    data: QueryExportIn,
+    user: CurrentUser,
+    session: SessionDep,
+    fmt: catalog.ExportFormat = Query(default="xlsx", alias="format"),
+) -> StreamingResponse:
+    """Run a console query again and download all its rows as XLSX, CSV or JSON.
+
+    The console shows at most THULE_DB_QUERY_ROW_LIMIT rows; the file gets up to the
+    export limit.
+    """
+    conn = await _get_connection(session, connection_id, user, Role.viewer)
+    export = _Export(fmt)
+
+    def start(
+        columns: list[catalog.QueryColumn], timezone: str
+    ) -> Callable[[list[Any]], Awaitable[None]]:
+        return export.open(query_writer(fmt, columns, timezone, QUERY_SHEET_TITLE))
+
+    async def read(db: asyncpg.Connection) -> tuple[int, bool]:
+        return await catalog.export_query(db, data.sql, limit=export.limit, start=start)
+
+    file, count, truncated = await export.run(conn, read)
+    await _audit(
+        session,
+        user,
+        "db.query_export",
+        conn,
+        {"sql": data.sql[:2000], "format": fmt, "rows": count, "truncated": truncated},
+    )
+    return export.response(file, "query", count, truncated)

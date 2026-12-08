@@ -366,6 +366,23 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return data as T;
 }
 
+/** A file from an export endpoint, with the row count the server reports. */
+async function download(path: string, body: unknown): Promise<TableExport> {
+  const response = await send('POST', path, body);
+  if (!response.ok) throw failure(response, path, await readBody(response));
+  let blob: Blob;
+  try {
+    blob = await response.blob();
+  } catch {
+    throw new ApiError(0, 'Загрузка файла прервалась. Повторите попытку.');
+  }
+  return {
+    blob,
+    rows: Number(response.headers.get('X-Export-Rows') ?? 0),
+    truncated: response.headers.get('X-Export-Truncated') === 'true',
+  };
+}
+
 const enc = encodeURIComponent;
 
 function query(params: Record<string, string | number | undefined | null>): string {
@@ -448,28 +465,13 @@ export const api = {
   rows: (id: string, schema: string, table: string, body: RowsRequest) =>
     request<RowsPage>('POST', `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/rows`, body),
   /** All rows for these filters and sort, as a file; the server builds it before answering. */
-  exportTable: async (
+  exportTable: (
     id: string,
     schema: string,
     table: string,
     format: ExportFormat,
     body: Pick<RowsRequest, 'filters' | 'sort'>,
-  ): Promise<TableExport> => {
-    const path = `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/export${query({ format })}`;
-    const response = await send('POST', path, body);
-    if (!response.ok) throw failure(response, path, await readBody(response));
-    let blob: Blob;
-    try {
-      blob = await response.blob();
-    } catch {
-      throw new ApiError(0, 'Загрузка файла прервалась. Повторите попытку.');
-    }
-    return {
-      blob,
-      rows: Number(response.headers.get('X-Export-Rows') ?? 0),
-      truncated: response.headers.get('X-Export-Truncated') === 'true',
-    };
-  },
+  ) => download(`/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/export${query({ format })}`, body),
   tableFormats: (id: string, schema: string, table: string, row_keys: string[]) =>
     request<DbCellFormat[]>(
       'POST',
@@ -518,4 +520,7 @@ export const api = {
     ),
   query: (id: string, sql: string, limit?: number) =>
     request<QueryResult>('POST', `/connections/${id}/query`, { sql, limit }),
+  /** Run the query again on the server and get all its rows as a file. */
+  exportQuery: (id: string, sql: string, format: ExportFormat) =>
+    download(`/connections/${id}/query/export${query({ format })}`, { sql }),
 };

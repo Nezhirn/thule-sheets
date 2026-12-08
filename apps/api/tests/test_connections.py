@@ -2,7 +2,7 @@ import asyncio
 import csv
 import io
 import json
-from datetime import datetime
+from datetime import UTC, datetime, time
 
 import asyncpg
 import httpx
@@ -12,7 +12,9 @@ from openpyxl import load_workbook
 from app.config import get_settings
 from app.main import app
 from app.models import AuditLog
+from app.pg.catalog import QueryColumn
 from app.routers import connections as connections_router
+from app.services.export import query_writer
 from tests.conftest import RAW_DSN, personal_workspace, register
 
 DEMO_SQL = """
@@ -529,6 +531,9 @@ async def test_read_only_connection_and_queries(client: httpx.AsyncClient, demo_
     await conn.close()
 
 
+# 0.1 + 0.2 as a double: 17 significant digits; openpyxl writes 16 of them.
+DOUBLE = pytest.approx(0.30000000000000004, rel=1e-15)
+
 EXPORT_SQL = """
 DROP SCHEMA IF EXISTS export CASCADE;
 CREATE SCHEMA export;
@@ -544,7 +549,7 @@ CREATE TABLE export.items (
     tags text[]
 );
 INSERT INTO export.items VALUES
-    (1, 'Первый, "в кавычках"', 10.50, 0.25, true, '2026-01-02',
+    (1, 'Первый, "в кавычках"', 10.50, 0.30000000000000004, true, '2026-01-02',
      '2026-10-01 10:00:00.25+03', '{"a": [1, 2], "b": null}', '{x,y}'),
     (2, '=SUM(A1:A2)', NULL, 'NaN', false, 'infinity', NULL, NULL, NULL),
     (12345678901234567, E'две\\nстроки\\x01', 123456789012345.67, 1e300, NULL, '1800-05-06',
@@ -581,7 +586,7 @@ async def test_export_table(client: httpx.AsyncClient, demo_db: None) -> None:
             "id": 1,
             "title": 'Первый, "в кавычках"',
             "price": 10.5,
-            "ratio": 0.25,
+            "ratio": 0.30000000000000004,
             "active": True,
             "born": "2026-01-02",
             "seen_at": items[0]["seen_at"],
@@ -606,7 +611,13 @@ async def test_export_table(client: httpx.AsyncClient, demo_db: None) -> None:
         header = sheet[1]
         assert [c.value for c in header] == names and all(c.font.bold for c in header)
         first, formula, wide = (list(row) for row in sheet.iter_rows(min_row=2))
-        assert [c.value for c in first[:5]] == [1, 'Первый, "в кавычках"', 10.5, 0.25, True]
+        assert [c.value for c in first[:5]] == [
+            1,
+            'Первый, "в кавычках"',
+            10.5,
+            DOUBLE,  # a number with 16 significant digits, more than Excel shows
+            True,
+        ]
         assert first[2].number_format == "0.00"
         assert first[5].value == datetime(2026, 1, 2)
         # The wall-clock time the grid shows, without a time zone.
@@ -684,6 +695,126 @@ async def test_export_is_cut_at_the_row_limit(
     ) as other:
         await register(other, "stranger@example.com")
         assert (await other.post(f"{base}?format=csv", json={})).status_code == 404
+
+
+QUERY_SQL = """
+SELECT 1 AS id, 12345678901234567::bigint AS big, 10.50::numeric(10, 2) AS price,
+       0.1::float8 + 0.2 AS f, 'NaN'::float8 AS nan, true AS ok,
+       '2026-10-01 10:00:00+03'::timestamptz AS at, '2026-01-02'::date AS d,
+       '{"a": [1, 2.50]}'::jsonb AS doc, ARRAY[1, 2] AS arr, ARRAY['{"x": 1}'::jsonb] AS docs,
+       NULL::text AS nothing, 'x' AS id, '=1+1' AS formula, '\\x0102'::bytea AS bin
+"""
+
+
+async def test_export_query(
+    client: httpx.AsyncClient, demo_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cid = await _connection(client)
+    url = f"/api/connections/{cid}/query/export"
+    names = ["id", "big", "price", "f", "nan", "ok", "at", "d", "doc", "arr", "docs"]
+    names += ["nothing", "id", "formula", "bin"]
+
+    # JSON: typed values in full precision; json values nested; repeated names made unique.
+    r = await client.post(f"{url}?format=json", json={"sql": QUERY_SQL})
+    assert r.status_code == 200, r.text
+    assert r.headers["x-export-rows"] == "1" and r.headers["x-export-truncated"] == "false"
+    assert b'"price":10.50' in r.content  # numeric digits as PostgreSQL has them
+    [item] = json.loads(r.content)
+    assert item == {
+        "id": 1,
+        "big": 12345678901234567,
+        "price": 10.5,
+        "f": 0.30000000000000004,
+        "nan": "NaN",
+        "ok": True,
+        "at": "2026-10-01T07:00:00+00:00",
+        "d": "2026-01-02",
+        "doc": {"a": [1, 2.5]},
+        "arr": [1, 2],
+        "docs": [{"x": 1}],
+        "nothing": None,
+        "id_2": "x",
+        "formula": "=1+1",
+        "bin": "\\x0102",
+    }
+
+    # CSV: the header as the result has it; numbers in full, dates in ISO 8601.
+    r = await client.post(f"{url}?format=csv", json={"sql": QUERY_SQL})
+    header, row = csv.reader(io.StringIO(r.content.decode("utf-8-sig"), newline=""))
+    assert header == names
+    assert row[:9] == [
+        "1",
+        "12345678901234567",
+        "10.50",
+        "0.30000000000000004",
+        "NaN",
+        "true",
+        "2026-10-01T07:00:00+00:00",
+        "2026-01-02",
+        '{"a": [1, 2.50]}',
+    ]
+    assert row[9] == "[1,2]" and row[11:] == ["", "x", "=1+1", "\\x0102"]
+
+    # XLSX: typed cells where Excel keeps the value exactly.
+    r = await client.post(f"{url}?format=xlsx", json={"sql": QUERY_SQL})
+    sheet = load_workbook(io.BytesIO(r.content)).active
+    assert sheet.title == "Результат"
+    assert [c.value for c in sheet[1]] == names
+    cells = list(sheet[2])
+    assert [c.value for c in cells[:6]] == [
+        1,
+        "12345678901234567",
+        10.5,
+        DOUBLE,
+        "NaN",
+        True,
+    ]
+    assert cells[6].value == datetime(2026, 10, 1, 7, 0)  # the session's time zone (UTC)
+    assert cells[7].value == datetime(2026, 1, 2)
+    assert cells[11].value is None and cells[13].value == "=1+1" and cells[13].data_type == "s"
+
+    # All rows, not only the ones the console shows; cut at the export limit.
+    monkeypatch.setattr(get_settings(), "db_query_row_limit", 5)
+    series = {"sql": "SELECT g FROM generate_series(1, 25) g"}
+    r = await client.post(f"{url}?format=json", json=series)
+    assert [item["g"] for item in json.loads(r.content)] == list(range(1, 26))
+    monkeypatch.setattr(get_settings(), "db_export_row_limit", 10)
+    r = await client.post(f"{url}?format=csv", json=series)
+    assert r.headers["x-export-rows"] == "10" and r.headers["x-export-truncated"] == "true"
+    assert len(r.content.decode("utf-8-sig").splitlines()) == 11
+
+    # The same rules as the console: one statement, read only, rows required.
+    delete = {"sql": "DELETE FROM demo.orders RETURNING id"}
+    assert (await client.post(f"{url}?format=csv", json=delete)).status_code == 403
+    r = await client.post(f"{url}?format=csv", json={"sql": "SELECT 1; SELECT 2"})
+    assert r.status_code == 422
+    r = await client.post(f"{url}?format=csv", json={"sql": "SET work_mem = '8MB'"})
+    assert r.status_code == 400
+    r = await client.post(f"{url}?format=csv", json={"sql": "SELECT * FROM missing"})
+    assert r.status_code == 422 and r.json()["detail"]["sqlstate"] == "42P01"
+
+    db = await asyncpg.connect(RAW_DSN)
+    try:
+        assert await db.fetchval("SELECT count(*) FROM demo.orders") == 25
+        rows = await db.fetch("SELECT details FROM audit_log WHERE action = 'db.query_export'")
+        assert len(rows) == 5
+        assert json.loads(rows[0]["details"])["sql"] == QUERY_SQL
+    finally:
+        await db.close()
+
+
+def test_query_export_shows_times_in_the_session_time_zone() -> None:
+    columns = [QueryColumn("at", "timestamptz"), QueryColumn("t", "timetz")]
+    at = datetime.fromisoformat("2026-10-01T07:00:00+00:00")
+    t = time(10, 0, tzinfo=UTC)
+    for zone, local in (("Europe/Moscow", datetime(2026, 10, 1, 10, 0)), ("<+03>-03", None)):
+        writer = query_writer("xlsx", columns, zone, "R")
+        writer.write([(at, t), (datetime.max.replace(tzinfo=UTC), None)])
+        rows = list(load_workbook(writer.finish()).active.values)
+        # Names zoneinfo does not know (POSIX specs) fall back to UTC.
+        assert rows[1] == (local or datetime(2026, 10, 1, 7, 0), "10:00:00+00:00")
+        assert rows[2] == ("9999-12-31T23:59:59.999999+00:00", None)  # 'infinity'
+        writer.close()
 
 
 async def test_private_hosts_blocked_when_disabled(client: httpx.AsyncClient) -> None:

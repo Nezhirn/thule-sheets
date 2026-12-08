@@ -39,6 +39,7 @@ FilterOp = Literal[
 ]
 COMPARISONS = {"eq": "=", "neq": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
 COUNT_TIMEOUT_MS = 3000
+NO_ROWS_MESSAGE = "The statement returns no rows; only queries are allowed here"
 
 
 class CatalogError(ValueError):
@@ -434,25 +435,71 @@ async def export_rows(
         f"SELECT {select} FROM {info.qualified} AS t{where}{order}"
         f" LIMIT {params.add(limit + 1)}::int"
     )
-    written = 0
     async with conn.transaction(readonly=True):
         if not order_parts:
             await _repeatable_scan(conn)
         if fmt == "xlsx":
             # Dates and times in a form the writer can parse, whatever the server's style.
             await conn.execute("SET LOCAL DateStyle = 'ISO, YMD'")
-        # A cursor keeps one batch in memory at a time; each fetch is a statement of its
-        # own for statement_timeout, so a long export is not cut by it.
         cursor = await conn.cursor(sql, *params.values)
-        while records := await cursor.fetch(EXPORT_BATCH):
-            rows = [r[0] if fmt == "json" else list(r.values()) for r in records]
-            room = limit - written
-            if len(rows) > room:
-                if room:
-                    await write(rows[:room])
-                return limit, True
-            await write(rows)
-            written += len(rows)
+        if fmt == "json":
+            return await _drain(cursor, limit, write, lambda record: record[0])
+        return await _drain(cursor, limit, write, lambda record: list(record.values()))
+
+
+@dataclass
+class QueryColumn:
+    name: str
+    type: str  # PostgreSQL type name: int4, numeric, jsonb, text[]...
+
+
+async def export_query(
+    conn: asyncpg.Connection,
+    sql: str,
+    *,
+    limit: int,
+    start: Callable[[list[QueryColumn], str], Callable[[list[Any]], Awaitable[None]]],
+) -> tuple[int, bool]:
+    """Run a console query again and pass all its rows, up to `limit`, to a writer.
+
+    Runs as `run_query` does: one statement, in a READ ONLY transaction. `start` gets
+    the result columns and the session's time zone before the first row and returns
+    the function that takes each batch of rows (tuples of asyncpg values).
+    Returns the number of rows written and whether the result had more than `limit`.
+    """
+    async with conn.transaction(readonly=True):
+        stmt = await conn.prepare(sql)
+        attributes = stmt.get_attributes()
+        if not attributes:
+            raise CatalogError(NO_ROWS_MESSAGE)
+        timezone = await conn.fetchval("SELECT current_setting('TimeZone')")
+        write = start([QueryColumn(a.name, a.type.name) for a in attributes], timezone)
+        cursor = await stmt.cursor()
+        return await _drain(cursor, limit, write, tuple)
+
+
+async def _drain(
+    cursor: asyncpg.cursor.Cursor,
+    limit: int,
+    write: Callable[[list[Any]], Awaitable[None]],
+    convert: Callable[[asyncpg.Record], Any],
+) -> tuple[int, bool]:
+    """Pass rows from a cursor to `write` in batches, at most `limit` of them.
+
+    A cursor keeps one batch in memory at a time; each fetch is a statement of its
+    own for statement_timeout, so a long export is not cut by it. Returns the number
+    of rows written and whether the cursor had more.
+    """
+    written = 0
+    while records := await cursor.fetch(EXPORT_BATCH):
+        rows = [convert(r) for r in records]
+        room = limit - written
+        if len(rows) > room:
+            if room:
+                await write(rows[:room])
+            return limit, True
+        await write(rows)
+        written += len(rows)
     return written, False
 
 
@@ -665,7 +712,7 @@ async def run_query(conn: asyncpg.Connection, sql: str, row_limit: int) -> dict[
         stmt = await conn.prepare(sql)
         columns = [{"name": a.name, "type": a.type.name} for a in stmt.get_attributes()]
         if not columns:
-            raise CatalogError("The statement returns no rows; only queries are allowed here")
+            raise CatalogError(NO_ROWS_MESSAGE)
         cursor = await stmt.cursor()
         records = await cursor.fetch(row_limit + 1)
     truncated = len(records) > row_limit

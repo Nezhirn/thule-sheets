@@ -8,7 +8,8 @@ import { useNavigate } from 'react-router';
 
 import { api, type QueryResult } from '../api/client';
 import { Button, useToast } from '../components/ui';
-import { rowsWord } from '../lib/format';
+import { formatNumber, rowsWord } from '../lib/format';
+import { ExportMenu } from './ExportMenu';
 import { gridTheme } from './grid';
 
 function resultToSnapshot(result: QueryResult, title: string): Record<string, unknown> {
@@ -48,11 +49,19 @@ function resultToSnapshot(result: QueryResult, title: string): Record<string, un
   };
 }
 
+/** Local date and time for file names: 2026-12-08 18-13. */
+function stamp(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}-${pad(date.getMinutes())}`;
+}
+
 export function SqlConsole({ connectionId, workspaceId }: { connectionId: string; workspaceId: string }) {
   const toast = useToast();
   const navigate = useNavigate();
   const [text, setText] = useState('SELECT now();');
   const [result, setResult] = useState<QueryResult | null>(null);
+  // The query whose result is shown: the editor text may have changed since.
+  const [executed, setExecuted] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [elapsed, setElapsed] = useState<number | null>(null);
@@ -63,6 +72,7 @@ export function SqlConsole({ connectionId, workspaceId }: { connectionId: string
     const started = performance.now();
     try {
       setResult(await api.query(connectionId, query));
+      setExecuted(query);
       setElapsed(performance.now() - started);
     } catch (err) {
       setResult(null);
@@ -137,15 +147,27 @@ export function SqlConsole({ connectionId, workspaceId }: { connectionId: string
           <span className="text-[12px] text-fg-subtle">Ctrl+Enter · только чтение</span>
           {result && (
             <span className="text-[12px] text-fg-muted">
-              {result.rows.length} {rowsWord(result.rows.length)}
+              {formatNumber(result.rows.length)} {rowsWord(result.rows.length)}
               {result.truncated ? ' (обрезано)' : ''}
               {elapsed !== null && ` · ${Math.round(elapsed)} мс`}
             </span>
           )}
           {result && result.rows.length > 0 && (
-            <Button size="sm" className="ml-auto" icon={<FileSpreadsheet className="size-3.5" />} onClick={() => void openAsWorkbook()}>
-              Открыть как таблицу
-            </Button>
+            <div className="ml-auto flex items-center gap-2">
+              <ExportMenu
+                variant="secondary"
+                fileName={`Запрос ${stamp()}`}
+                load={(format) => api.exportQuery(connectionId, executed, format)}
+                note={
+                  result.truncated
+                    ? `Запрос выполнится заново: в файл попадут все строки, а не только показанные ${formatNumber(result.rows.length)}.`
+                    : 'Запрос выполнится заново, в файл попадут все строки результата.'
+                }
+              />
+              <Button size="sm" icon={<FileSpreadsheet className="size-3.5" />} onClick={() => void openAsWorkbook()}>
+                Открыть как таблицу
+              </Button>
+            </div>
           )}
         </div>
       </div>
