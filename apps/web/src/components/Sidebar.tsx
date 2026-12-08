@@ -15,6 +15,7 @@ import {
   Plus,
   Settings,
   Star,
+  Trash2,
   Users,
   type LucideIcon,
 } from 'lucide-react';
@@ -154,6 +155,22 @@ export function Sidebar() {
   const [saving, setSaving] = useState(false);
   const [collapsed, toggleCollapsed] = useCollapsed();
 
+  async function removeWorkspace(workspaceId: string, workspaceName: string) {
+    if (!window.confirm(`Удалить пространство «${workspaceName}»? Вместе с ним удалятся его таблицы и подключения.`)) {
+      return;
+    }
+    try {
+      await api.deleteWorkspace(workspaceId);
+      await queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      await queryClient.invalidateQueries({ queryKey: ['workbooks'] });
+      await queryClient.invalidateQueries({ queryKey: ['connections'] });
+      navigate('/');
+      toast('Пространство удалено', 'success');
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    }
+  }
+
   async function createWorkspace() {
     if (!name.trim() || saving) return;
     setSaving(true);
@@ -222,13 +239,27 @@ export function Sidebar() {
         </SectionTitle>
         <nav className="flex flex-col gap-0.5">
           {workspaces.data?.map((workspace) => (
-            <NavItem
-              key={workspace.id}
-              to={`/w/${workspace.id}`}
-              icon={WORKSPACE_ICONS[workspace.icon] ?? Folder}
-              label={workspace.name}
-              collapsed={collapsed}
-            />
+            <div key={workspace.id} className="group flex items-center gap-1">
+              <div className="min-w-0 flex-1">
+                <NavItem
+                  to={`/w/${workspace.id}`}
+                  icon={WORKSPACE_ICONS[workspace.icon] ?? Folder}
+                  label={workspace.name}
+                  collapsed={collapsed}
+                />
+              </div>
+              {!collapsed && workspace.role === 'owner' && !workspace.is_personal && (
+                <Tooltip label="Удалить пространство">
+                  <button
+                    aria-label="Удалить пространство"
+                    onClick={() => void removeWorkspace(workspace.id, workspace.name)}
+                    className="mr-1 rounded-md p-1 text-fg-subtle opacity-0 transition hover:bg-hover hover:text-bad group-hover:opacity-100"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </Tooltip>
+              )}
+            </div>
           ))}
         </nav>
 

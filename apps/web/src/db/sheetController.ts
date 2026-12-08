@@ -686,8 +686,10 @@ export class DbSheetController {
         return;
       }
       if (last >= this.rowCount) this.growNewRowsTo(last);
-      this.api.syncExecuteCommand('sheet.command.set-range-values', {
-        unitId: this.unitId, subUnitId: SHEET_ID, value,
+      await this.api.executeCommand('sheet.command.set-range-values', {
+        unitId: this.unitId,
+        subUnitId: SHEET_ID,
+        value,
       });
     } finally {
       this.pasting = false;

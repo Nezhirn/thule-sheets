@@ -368,11 +368,11 @@ export const api = {
   logout: () => request<void>('POST', '/auth/logout'),
 
   workspaces: () => request<Workspace[]>('GET', '/workspaces'),
+  deleteWorkspace: (workspaceId: string) => request<void>('DELETE', `/workspaces/${workspaceId}`),
   createWorkspace: (name: string, icon = 'folder') =>
     request<Workspace>('POST', '/workspaces', { name, icon }),
   updateWorkspace: (id: string, name: string, icon: string) =>
     request<Workspace>('PATCH', `/workspaces/${id}`, { name, icon }),
-  deleteWorkspace: (id: string) => request<void>('DELETE', `/workspaces/${id}`),
 
   workbooks: (params: { view?: string; workspace_id?: string; q?: string }) =>
     request<WorkbookItem[]>('GET', `/workbooks${query(params)}`),
