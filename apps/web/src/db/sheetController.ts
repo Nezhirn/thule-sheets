@@ -9,6 +9,7 @@
  *   changes such as inserting columns) are rejected before Univer applies them.
  */
 import { CommandType, type ICellData, type IColumnData, type IRange, type IStyleData } from '@univerjs/core';
+import { UpdateRuleType } from '@univerjs/preset-sheets-data-validation';
 
 import {
   api as http,
@@ -39,6 +40,7 @@ const SET_RANGE_VALUES = 'sheet.mutation.set-range-values';
 const SET_ROW_COUNT = 'sheet.mutation.set-worksheet-row-count';
 const SET_NUMFMT = 'sheet.mutation.set.numfmt';
 const REMOVE_NUMFMT = 'sheet.mutation.remove.numfmt';
+const UPDATE_VALIDATION_RULE = 'data-validation.mutation.updateRule';
 type CellMatrix = Record<number, Record<number, ICellData>>;
 type FormatRanges = { ranges?: IRange[]; values?: Record<string, { ranges: IRange[] }> };
 // Mutations a user may trigger on a database sheet. Anything else (insert/remove/move rows
@@ -808,11 +810,23 @@ export class DbSheetController {
     try {
       this.api.syncExecuteCommand(SET_ROW_COUNT, { unitId: this.unitId, subUnitId: SHEET_ID, rowCount: count });
       this.writeCells(this.blankCells(previous, count));
-      const sheet = this.sheet();
-      for (const rule of sheet?.getDataValidations() ?? []) {
+      for (const rule of this.sheet()?.getDataValidations() ?? []) {
         // Rules are created per column with uid `dv-<column>` (see build()).
         const column = Number(/^dv-(\d+)$/.exec(rule.rule.uid)?.[1]);
-        if (sheet && Number.isInteger(column)) rule.setRanges([sheet.getRange(0, column, count, 1)]);
+        if (!Number.isInteger(column)) continue;
+        // The mutation, not FDataValidation.setRanges(): the command behind setRanges() puts the
+        // change on the undo stack (Ctrl+Z then hit "structure can't change") and, as a user
+        // edit, makes Univer re-measure the height of every row in the column.
+        this.api.syncExecuteCommand(UPDATE_VALIDATION_RULE, {
+          unitId: this.unitId,
+          subUnitId: SHEET_ID,
+          ruleId: rule.rule.uid,
+          payload: {
+            type: UpdateRuleType.RANGE,
+            payload: [{ startRow: 0, endRow: count - 1, startColumn: column, endColumn: column }],
+          },
+          source: 'patched',
+        });
       }
     } finally {
       this.internal = false;

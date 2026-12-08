@@ -19,7 +19,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { api, type DbTableInfo, type FilterOp, type RowsRequest } from '../api/client';
 import { Button, Input, Select, Spinner, Tooltip, useConfirm, useToast } from '../components/ui';
-import { EMPTY_SELECTION, readSelection, type SelectionState } from '../editor/actions';
+import { EMPTY_SELECTION, readSelection, sameSelection, type SelectionState } from '../editor/actions';
 import { FormulaBar } from '../editor/FormulaBar';
 import { useInversion } from '../editor/inversion';
 import { Toolbar } from '../editor/Toolbar';
@@ -110,17 +110,23 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
     // SelectionChanged is not wired for workbooks created after the first render (Univer 1.2),
     // so follow the selection operation instead.
     let frame = 0;
+    const syncSelection = () => {
+      const next = readSelection(handle.api);
+      // Scrolling and block loads run commands too; re-rendering the page for each one
+      // made scrolling stutter.
+      setSelection((current) => (sameSelection(current, next) ? current : next));
+    };
     const selectionSub = handle.api.addEvent(handle.api.Event.CommandExecuted, () => {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
         const sheet = handle.api.getActiveWorkbook()?.getActiveSheet();
         if (!sheet) return;
-        setSelection(readSelection(handle.api));
+        syncSelection();
         setZoom(sheet.getZoom());
       });
     });
-    void ctrl.load(queryRef.current).then(() => setSelection(readSelection(handle.api)));
+    void ctrl.load(queryRef.current).then(syncSelection);
     setUniver(handle.api);
     return () => {
       selectionSub.dispose();

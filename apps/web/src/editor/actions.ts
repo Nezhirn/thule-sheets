@@ -94,6 +94,11 @@ function cellInput(range: NonNullable<ReturnType<typeof activeRange>>): string {
   return value === null || value === undefined ? '' : String(value);
 }
 
+/** Fields are plain values, so equal fields mean nothing on the toolbar or formula bar changed. */
+export function sameSelection(a: SelectionState, b: SelectionState): boolean {
+  return (Object.keys(a) as Array<keyof SelectionState>).every((key) => a[key] === b[key]);
+}
+
 export function readSelection(api: FUniver): SelectionState {
   const range = activeRange(api);
   if (!range) return EMPTY_SELECTION;

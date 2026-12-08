@@ -19,6 +19,7 @@ import { createUniver, defaultTheme, type FUniver } from '@univerjs/presets';
 import { CalculationMode } from '@univerjs/sheets-formula';
 
 import { isInverted } from './inversion';
+import { installLongTextRendering } from './longText';
 
 import '@univerjs/preset-sheets-core/lib/index.css';
 import '@univerjs/preset-sheets-conditional-formatting/lib/index.css';
@@ -47,6 +48,7 @@ export interface BootOptions {
 }
 
 export function bootUniver(container: HTMLElement, options: BootOptions = {}): UniverHandle {
+  installLongTextRendering();
   // Each instance renders into its own element. A rebuild (new table metadata, a restored
   // version) boots the next instance while the previous one is still being torn down, and
   // that teardown, sharing the element, left the new grid blank.
