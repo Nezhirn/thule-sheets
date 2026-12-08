@@ -179,9 +179,11 @@ export function Dialog({
         <RDialog.Overlay className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[2px]" />
         <RDialog.Content
           style={{ width }}
-          className="window fixed left-1/2 top-[14vh] z-50 max-h-[76vh] max-w-[calc(100vw-32px)] -translate-x-1/2 overflow-hidden outline-none"
+          // A column: the header and footer keep their size and only the body scrolls, so the
+          // buttons stay on screen however tall the description and the window are.
+          className="window fixed left-1/2 top-[14vh] z-50 flex max-h-[calc(86dvh-16px)] max-w-[calc(100vw-32px)] -translate-x-1/2 flex-col overflow-hidden outline-none"
         >
-          <div className={clsx('flex items-start justify-between gap-4 px-6 pt-5', !hasBody && 'pb-5')}>
+          <div className={clsx('flex shrink-0 items-start justify-between gap-4 px-6 pt-5', !hasBody && 'pb-5')}>
             <div>
               <RDialog.Title className="text-[15px] font-semibold">{title}</RDialog.Title>
               {description ? (
@@ -194,8 +196,8 @@ export function Dialog({
               <X className="size-4" />
             </RDialog.Close>
           </div>
-          {hasBody && <div className="max-h-[calc(76vh-130px)] overflow-auto px-6 py-4">{children}</div>}
-          {footer && <div className="flex justify-end gap-2 border-t border-line px-6 py-3.5">{footer}</div>}
+          {hasBody && <div className="min-h-0 flex-1 overflow-auto px-6 py-4">{children}</div>}
+          {footer && <div className="flex shrink-0 justify-end gap-2 border-t border-line px-6 py-3.5">{footer}</div>}
         </RDialog.Content>
       </RDialog.Portal>
     </RDialog.Root>
