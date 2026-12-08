@@ -1,4 +1,5 @@
 import io
+import re
 import time
 import zipfile
 from collections.abc import Callable
@@ -112,9 +113,13 @@ def test_xlsx_import_keeps_cached_formula_results() -> None:
         for item in source.infolist():
             content = source.read(item.filename)
             if item.filename == "xl/worksheets/sheet1.xml":
-                content = content.replace(
-                    b"<f>SUM(B1:B2)</f><v />", b"<f>SUM(B1:B2)</f><v>42.5</v>"
+                # The empty value is <v /> or <v></v>, depending on the XML writer (lxml).
+                content, found = re.subn(
+                    rb"<f>SUM\(B1:B2\)</f><v ?/>|<f>SUM\(B1:B2\)</f><v></v>",
+                    b"<f>SUM(B1:B2)</f><v>42.5</v>",
+                    content,
                 )
+                assert found == 1
             target.writestr(item, content)
     snapshot = xlsx_to_snapshot(patched.getvalue(), "Кэш")
     cell = snapshot["sheets"][snapshot["sheetOrder"][0]]["cellData"]["2"]["1"]

@@ -1,7 +1,6 @@
 import uuid
 from pathlib import PurePath
 from typing import Any, Literal
-from urllib.parse import quote
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
@@ -10,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep, load_workbook, require_workspace_role
 from app.models import Role, Workbook
+from app.services.export import XLSX_MIME, content_disposition
 from app.services.xlsx import (
     ConversionError,
     csv_to_snapshot,
@@ -19,14 +19,6 @@ from app.services.xlsx import (
 )
 
 router = APIRouter(prefix="/workbooks", tags=["files"])
-
-XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-
-
-def _content_disposition(filename: str) -> str:
-    ascii_name = filename.encode("ascii", "ignore").decode() or "export"
-    ascii_name = ascii_name.replace('"', "").replace("\\", "")
-    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
 
 
 async def _read_limited(file: UploadFile) -> bytes:
@@ -99,7 +91,7 @@ async def export_workbook(
         content,
         media_type=media_type,
         headers={
-            "Content-Disposition": _content_disposition(f"{workbook.title}.{format}"),
+            "Content-Disposition": content_disposition(f"{workbook.title}.{format}"),
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",
         },

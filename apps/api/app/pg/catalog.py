@@ -14,6 +14,7 @@ Safety rules:
 import json
 import math
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -323,6 +324,34 @@ def _tiebreaker(info: TableInfo) -> list[str]:
     return ["t::text"]  # views and foreign tables: identical rows are indistinguishable anyway
 
 
+def _order_parts(info: TableInfo, sort: list[SortIn]) -> list[str]:
+    """ORDER BY terms: the requested sort, then a tiebreaker that makes the order stable."""
+    parts = []
+    for s in sort:
+        col = info.column(s.column)
+        parts.append(f"t.{quote_ident(col.name)} {'DESC' if s.desc else 'ASC'} NULLS LAST")
+    # A stable order is required for offset paging.
+    # The select list casts columns to text under the same names, so ORDER BY must
+    # reference the table columns explicitly (t.col) to keep typed ordering.
+    sorted_by = {quote_ident(s.column) for s in sort}
+    if info.primary_key or sort:
+        # The tiebreaker rides on a sort the query needs anyway; on its own (no primary
+        # key, no sort) it would sort the whole table for every block.
+        parts += [p for p in _tiebreaker(info) if p.removeprefix("t.") not in sorted_by]
+    return parts
+
+
+async def _repeatable_scan(conn: asyncpg.Connection) -> None:
+    """Make an unordered scan return rows in the same order every time (in a transaction).
+
+    Unordered scans are repeatable only without synchronized and parallel scans,
+    which start mid-table or interleave workers' rows differently on each query.
+    """
+    await conn.execute(
+        "SET LOCAL synchronize_seqscans = off; SET LOCAL max_parallel_workers_per_gather = 0"
+    )
+
+
 async def fetch_rows(
     conn: asyncpg.Connection,
     info: TableInfo,
@@ -335,18 +364,7 @@ async def fetch_rows(
 ) -> dict[str, Any]:
     params = _Params()
     where = _where(info, filters, params)
-    order_parts = []
-    for s in sort:
-        col = info.column(s.column)
-        order_parts.append(f"t.{quote_ident(col.name)} {'DESC' if s.desc else 'ASC'} NULLS LAST")
-    # A stable order is required for offset paging.
-    # The select list casts columns to text under the same names, so ORDER BY must
-    # reference the table columns explicitly (t.col) to keep typed ordering.
-    sorted_by = {quote_ident(s.column) for s in sort}
-    if info.primary_key or sort:
-        # The tiebreaker rides on a sort the query needs anyway; on its own (no primary
-        # key, no sort) it would sort the whole table for every block.
-        order_parts += [p for p in _tiebreaker(info) if p.removeprefix("t.") not in sorted_by]
+    order_parts = _order_parts(info, sort)
     order = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
     limit_p, offset_p = params.add(limit), params.add(offset)
     sql = (
@@ -355,12 +373,7 @@ async def fetch_rows(
     )
     async with conn.transaction(readonly=True):
         if not order_parts:
-            # Unordered scans are repeatable only without synchronized and parallel scans,
-            # which start mid-table or interleave workers' rows differently on each query.
-            await conn.execute(
-                "SET LOCAL synchronize_seqscans = off;"
-                " SET LOCAL max_parallel_workers_per_gather = 0"
-            )
+            await _repeatable_scan(conn)
         rows = await conn.fetch(sql, *params.values)
     if count:
         total, exact = await _count(conn, info, filters)
@@ -388,6 +401,59 @@ async def _count(
             return int(total), True
     except asyncpg.QueryCanceledError:
         return info.estimated_rows, False
+
+
+ExportFormat = Literal["xlsx", "csv", "json"]
+EXPORT_BATCH = 1000
+
+
+async def export_rows(
+    conn: asyncpg.Connection,
+    info: TableInfo,
+    *,
+    fmt: ExportFormat,
+    filters: list[FilterIn],
+    sort: list[SortIn],
+    limit: int,
+    write: Callable[[list[Any]], Awaitable[None]],
+) -> tuple[int, bool]:
+    """Read the rows the grid shows for these filters and sort, all of them, in batches.
+
+    CSV and XLSX rows are lists of column values as text, the form the grid shows;
+    a JSON row is one object built by PostgreSQL, so numbers, booleans and json
+    columns keep their types. Returns the number of rows passed to `write` and
+    whether the table had more than `limit` of them.
+    """
+    params = _Params()
+    where = _where(info, filters, params)
+    order_parts = _order_parts(info, sort)
+    order = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
+    select = "row_to_json(t)::text" if fmt == "json" else _select_list(info)
+    # One row past the limit tells a cut export from a table of exactly `limit` rows.
+    sql = (
+        f"SELECT {select} FROM {info.qualified} AS t{where}{order}"
+        f" LIMIT {params.add(limit + 1)}::int"
+    )
+    written = 0
+    async with conn.transaction(readonly=True):
+        if not order_parts:
+            await _repeatable_scan(conn)
+        if fmt == "xlsx":
+            # Dates and times in a form the writer can parse, whatever the server's style.
+            await conn.execute("SET LOCAL DateStyle = 'ISO, YMD'")
+        # A cursor keeps one batch in memory at a time; each fetch is a statement of its
+        # own for statement_timeout, so a long export is not cut by it.
+        cursor = await conn.cursor(sql, *params.values)
+        while records := await cursor.fetch(EXPORT_BATCH):
+            rows = [r[0] if fmt == "json" else list(r.values()) for r in records]
+            room = limit - written
+            if len(rows) > room:
+                if room:
+                    await write(rows[:room])
+                return limit, True
+            await write(rows)
+            written += len(rows)
+    return written, False
 
 
 # ------------------------------------------------------------------ editing

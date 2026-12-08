@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     db_statement_timeout_ms: int = 15_000
     db_query_row_limit: int = 10_000
     db_page_size_max: int = 1_000
+    # Rows in one table export (XLSX holds at most 1,048,575 below its header).
+    db_export_row_limit: int = 1_000_000
 
     @model_validator(mode="after")
     def _reject_legacy_database_url(self) -> "Settings":

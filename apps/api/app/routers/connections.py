@@ -1,4 +1,5 @@
 import contextlib
+import io
 import json
 import logging
 import uuid
@@ -6,13 +7,15 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import IO, Annotated, Any, Literal
 
 import asyncpg
 from fastapi import APIRouter, HTTPException, Path, Query, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep, require_workspace_role, workspace_role
@@ -27,6 +30,13 @@ from app.pg.pools import (
     pools,
 )
 from app.security import encrypt_secret
+from app.services.export import (
+    EXCEL_ROWS_MAX,
+    MEDIA_TYPES,
+    TableWriter,
+    content_disposition,
+    table_writer,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/connections", tags=["connections"])
@@ -85,6 +95,11 @@ class RowsQuery(BaseModel):
     sort: list[catalog.SortIn] = Field(default_factory=list, max_length=5)
     # count(*) can take seconds on large tables; the client needs it for the first block only.
     count: bool = True
+
+
+class ExportQuery(BaseModel):
+    filters: list[catalog.FilterIn] = Field(default_factory=list, max_length=20)
+    sort: list[catalog.SortIn] = Field(default_factory=list, max_length=5)
 
 
 FormatRowKey = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -425,6 +440,94 @@ async def get_rows(
             )
         except Exception as exc:
             raise _db_error(exc) from exc
+
+
+EXPORT_CHUNK = 256 * 1024
+
+
+@router.post("/{connection_id}/schemas/{schema}/tables/{table}/export")
+async def export_table(
+    connection_id: uuid.UUID,
+    schema: str,
+    table: str,
+    query: ExportQuery,
+    user: CurrentUser,
+    session: SessionDep,
+    fmt: catalog.ExportFormat = Query(default="xlsx", alias="format"),
+) -> StreamingResponse:
+    """Download all rows the grid shows for these filters and sort as XLSX, CSV or JSON.
+
+    The file is complete before the response starts (see app.services.export). Headers
+    X-Export-Rows and X-Export-Truncated tell the client how many rows it holds and
+    whether the table had more than the export limit.
+    """
+    conn = await _get_connection(session, connection_id, user, Role.viewer)
+    limit = get_settings().db_export_row_limit
+    if fmt == "xlsx":
+        limit = min(limit, EXCEL_ROWS_MAX - 1)  # the header takes one row
+    writer: TableWriter | None = None
+    try:
+        async with _acquire(conn) as db:
+            try:
+                info = await catalog.table_info(db, schema, table)
+                writer = table_writer(fmt, info.columns, table)
+
+                async def write(rows: list[Any]) -> None:
+                    assert writer is not None
+                    await run_in_threadpool(writer.write, rows)
+
+                count, truncated = await catalog.export_rows(
+                    db,
+                    info,
+                    fmt=fmt,
+                    filters=query.filters,
+                    sort=query.sort,
+                    limit=limit,
+                    write=write,
+                )
+            except Exception as exc:
+                raise _db_error(exc) from exc
+        file = await run_in_threadpool(writer.finish)
+    except BaseException:
+        if writer is not None:
+            writer.close()
+        raise
+    size = file.seek(0, io.SEEK_END)
+    file.seek(0)
+    await _audit(
+        session,
+        user,
+        "db.export",
+        conn,
+        {
+            "schema": schema,
+            "table": table,
+            "format": fmt,
+            "rows": count,
+            "truncated": truncated,
+            "filters": [f.model_dump() for f in query.filters],
+        },
+    )
+    return StreamingResponse(
+        _file_chunks(file),
+        media_type=MEDIA_TYPES[fmt],
+        headers={
+            "Content-Length": str(size),
+            "Content-Disposition": content_disposition(f"{table}.{fmt}"),
+            "X-Export-Rows": str(count),
+            "X-Export-Truncated": "true" if truncated else "false",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def _file_chunks(file: IO[bytes]) -> AsyncIterator[bytes]:
+    try:
+        while chunk := await run_in_threadpool(file.read, EXPORT_CHUNK):
+            yield chunk
+    finally:
+        file.close()
 
 
 # ------------------------------------------------------------------ personal table formatting

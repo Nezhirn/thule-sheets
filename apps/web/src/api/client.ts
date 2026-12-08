@@ -157,6 +157,15 @@ export interface RowsRequest {
   count?: boolean;
 }
 
+export type ExportFormat = 'xlsx' | 'csv' | 'json';
+
+export interface TableExport {
+  blob: Blob;
+  rows: number;
+  /** The table had more rows than one export holds; the file has the first `rows`. */
+  truncated: boolean;
+}
+
 export interface RowsPage {
   rows: Array<Array<string | null>>;
   total: number;
@@ -322,7 +331,9 @@ export function errorMessage(status: number, detail: unknown): string {
 /** Fired when a request is rejected for an expired or missing session. */
 export const UNAUTHORIZED_EVENT = 'thule:unauthorized';
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+const OFFLINE = 'Нет связи с сервером. Проверьте подключение к сети и повторите попытку.';
+
+async function send(method: string, path: string, body?: unknown): Promise<Response> {
   const init: RequestInit = { method, credentials: 'same-origin', headers: {} };
   if (body instanceof FormData) {
     init.body = body;
@@ -330,21 +341,28 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     init.body = JSON.stringify(body);
     (init.headers as Record<string, string>)['Content-Type'] = 'application/json';
   }
-  let response: Response;
   try {
-    response = await fetch(`/api${path}`, init);
+    return await fetch(`/api${path}`, init);
   } catch {
-    throw new ApiError(0, 'Нет связи с сервером. Проверьте подключение к сети и повторите попытку.');
+    throw new ApiError(0, OFFLINE);
   }
+}
+
+async function readBody(response: Response): Promise<unknown> {
+  return response.headers.get('content-type')?.includes('application/json') ? response.json() : response.text();
+}
+
+function failure(response: Response, path: string, data: unknown): ApiError {
+  if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+  const detail = typeof data === 'object' && data ? (data as { detail?: unknown }).detail : data;
+  return new ApiError(response.status, errorMessage(response.status, detail), detail);
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const response = await send(method, path, body);
   if (response.status === 204) return undefined as T;
-  const data = response.headers.get('content-type')?.includes('application/json')
-    ? await response.json()
-    : await response.text();
-  if (!response.ok) {
-    if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
-    const detail = typeof data === 'object' && data ? (data as { detail?: unknown }).detail : data;
-    throw new ApiError(response.status, errorMessage(response.status, detail), detail);
-  }
+  const data = await readBody(response);
+  if (!response.ok) throw failure(response, path, data);
   return data as T;
 }
 
@@ -429,6 +447,29 @@ export const api = {
     request<DbTableInfo>('GET', `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}`),
   rows: (id: string, schema: string, table: string, body: RowsRequest) =>
     request<RowsPage>('POST', `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/rows`, body),
+  /** All rows for these filters and sort, as a file; the server builds it before answering. */
+  exportTable: async (
+    id: string,
+    schema: string,
+    table: string,
+    format: ExportFormat,
+    body: Pick<RowsRequest, 'filters' | 'sort'>,
+  ): Promise<TableExport> => {
+    const path = `/connections/${id}/schemas/${enc(schema)}/tables/${enc(table)}/export${query({ format })}`;
+    const response = await send('POST', path, body);
+    if (!response.ok) throw failure(response, path, await readBody(response));
+    let blob: Blob;
+    try {
+      blob = await response.blob();
+    } catch {
+      throw new ApiError(0, 'Загрузка файла прервалась. Повторите попытку.');
+    }
+    return {
+      blob,
+      rows: Number(response.headers.get('X-Export-Rows') ?? 0),
+      truncated: response.headers.get('X-Export-Truncated') === 'true',
+    };
+  },
   tableFormats: (id: string, schema: string, table: string, row_keys: string[]) =>
     request<DbCellFormat[]>(
       'POST',

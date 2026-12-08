@@ -1,8 +1,13 @@
 import asyncio
+import csv
+import io
+import json
+from datetime import datetime
 
 import asyncpg
 import httpx
 import pytest
+from openpyxl import load_workbook
 
 from app.config import get_settings
 from app.main import app
@@ -522,6 +527,163 @@ async def test_read_only_connection_and_queries(client: httpx.AsyncClient, demo_
     conn = await asyncpg.connect(RAW_DSN)
     assert await conn.fetchval("SELECT count(*) FROM demo.orders") == 25
     await conn.close()
+
+
+EXPORT_SQL = """
+DROP SCHEMA IF EXISTS export CASCADE;
+CREATE SCHEMA export;
+CREATE TABLE export.items (
+    id bigint PRIMARY KEY,
+    title text,
+    price numeric(20, 2),
+    ratio double precision,
+    active boolean,
+    born date,
+    seen_at timestamptz,
+    doc jsonb,
+    tags text[]
+);
+INSERT INTO export.items VALUES
+    (1, 'Первый, "в кавычках"', 10.50, 0.25, true, '2026-01-02',
+     '2026-10-01 10:00:00.25+03', '{"a": [1, 2], "b": null}', '{x,y}'),
+    (2, '=SUM(A1:A2)', NULL, 'NaN', false, 'infinity', NULL, NULL, NULL),
+    (12345678901234567, E'две\\nстроки\\x01', 123456789012345.67, 1e300, NULL, '1800-05-06',
+     NULL, '"text"', '{}');
+"""
+
+
+async def test_export_table(client: httpx.AsyncClient, demo_db: None) -> None:
+    db = await asyncpg.connect(RAW_DSN)
+    await db.execute(EXPORT_SQL)
+    cid = await _connection(client)
+    base = f"/api/connections/{cid}/schemas/export/tables/items"
+    by_id = {"sort": [{"column": "id", "desc": False}]}
+    try:
+        grid = (await client.post(f"{base}/rows", json={**by_id, "limit": 10})).json()["rows"]
+        names = ["id", "title", "price", "ratio", "active", "born", "seen_at", "doc", "tags"]
+
+        # CSV: the values the grid shows, NULL as an empty field.
+        r = await client.post(f"{base}/export?format=csv", json=by_id)
+        assert r.status_code == 200, r.text
+        assert r.headers["content-type"] == "text/csv; charset=utf-8"
+        assert r.headers["x-export-rows"] == "3" and r.headers["x-export-truncated"] == "false"
+        assert r.headers["content-length"] == str(len(r.content))
+        assert "items.csv" in r.headers["content-disposition"]
+        assert r.content.startswith(b"\xef\xbb\xbf")
+        rows = list(csv.reader(io.StringIO(r.content.decode("utf-8-sig"), newline="")))
+        assert rows == [names] + [[v if v is not None else "" for v in row] for row in grid]
+
+        # JSON: typed values built by PostgreSQL, json columns nested.
+        r = await client.post(f"{base}/export?format=json", json=by_id)
+        assert r.status_code == 200 and r.headers["content-type"] == "application/json"
+        items = json.loads(r.content)
+        assert items[0] == {
+            "id": 1,
+            "title": 'Первый, "в кавычках"',
+            "price": 10.5,
+            "ratio": 0.25,
+            "active": True,
+            "born": "2026-01-02",
+            "seen_at": items[0]["seen_at"],
+            "doc": {"a": [1, 2], "b": None},
+            "tags": ["x", "y"],
+        }
+        assert datetime.fromisoformat(items[0]["seen_at"]) == datetime.fromisoformat(
+            "2026-10-01T10:00:00.25+03:00"
+        )
+        assert items[1]["ratio"] == "NaN" and items[1]["born"] == "infinity"
+        assert items[1]["price"] is None and items[1]["doc"] is None
+        assert items[2]["id"] == 12345678901234567 and items[2]["doc"] == "text"
+        assert items[2]["title"] == "две\nстроки\x01"
+
+        # XLSX: typed cells where Excel keeps the value exactly, text otherwise.
+        r = await client.post(f"{base}/export?format=xlsx", json=by_id)
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("application/vnd.openxmlformats")
+        sheet = load_workbook(io.BytesIO(r.content)).active
+        assert sheet.title == "items"
+        assert sheet.freeze_panes == "A2" and sheet.auto_filter.ref == "A1:I4"
+        header = sheet[1]
+        assert [c.value for c in header] == names and all(c.font.bold for c in header)
+        first, formula, wide = (list(row) for row in sheet.iter_rows(min_row=2))
+        assert [c.value for c in first[:5]] == [1, 'Первый, "в кавычках"', 10.5, 0.25, True]
+        assert first[2].number_format == "0.00"
+        assert first[5].value == datetime(2026, 1, 2)
+        # The wall-clock time the grid shows, without a time zone.
+        assert first[6].value == datetime.fromisoformat(grid[0][6]).replace(tzinfo=None)
+        assert first[7].value == grid[0][7] and first[8].value == "{x,y}"
+        assert formula[1].value == "=SUM(A1:A2)" and formula[1].data_type == "s"
+        assert [c.value for c in formula[2:6]] == [None, "NaN", False, "infinity"]
+        # More digits than Excel keeps, and dates before 1900, stay text.
+        assert wide[0].value == "12345678901234567" and wide[2].value == "123456789012345.67"
+        assert wide[3].value == 1e300 and wide[5].value == "1800-05-06"
+        assert wide[1].value == "две\nстроки"  # control characters dropped
+
+        # Filters and sort are those of the grid.
+        r = await client.post(
+            f"{base}/export?format=json",
+            json={
+                "filters": [{"column": "active", "op": "not_null"}],
+                "sort": [{"column": "id", "desc": True}],
+            },
+        )
+        assert [item["id"] for item in json.loads(r.content)] == [2, 1]
+        nothing = {"filters": [{"column": "id", "op": "eq", "value": "0"}]}
+        r = await client.post(f"{base}/export?format=json", json=nothing)
+        assert r.content == b"[]\n" and r.headers["x-export-rows"] == "0"
+        r = await client.post(f"{base}/export?format=xlsx", json=nothing)
+        assert [
+            [c.value for c in row] for row in load_workbook(io.BytesIO(r.content)).active.rows
+        ] == [names]
+
+        # Views have no primary key; their rows come out all the same.
+        r = await client.post(
+            f"/api/connections/{cid}/schemas/demo/tables/paid/export?format=json", json={}
+        )
+        assert len(json.loads(r.content)) == 9
+
+        # Errors come as HTTP errors, not as a file cut short.
+        r = await client.post(f"{base}/export?format=pdf", json={})
+        assert r.status_code == 422
+        r = await client.post(
+            f"{base}/export", json={"filters": [{"column": "x", "op": "is_null"}]}
+        )
+        assert r.status_code == 400 and r.json()["detail"] == "Unknown column 'x'"
+        r = await client.post(f"/api/connections/{cid}/schemas/export/tables/nope/export", json={})
+        assert r.status_code == 400
+
+        actions = await db.fetch("SELECT details FROM audit_log WHERE action = 'db.export'")
+        assert len(actions) == 7
+        assert json.loads(actions[0]["details"])["format"] == "csv"
+    finally:
+        await db.execute("DROP SCHEMA export CASCADE")
+        await db.close()
+
+
+async def test_export_is_cut_at_the_row_limit(
+    client: httpx.AsyncClient, demo_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "db_export_row_limit", 10)
+    cid = await _connection(client, read_only=True)
+    base = f"/api/connections/{cid}/schemas/demo/tables/orders/export"
+    for fmt in ("csv", "json", "xlsx"):
+        r = await client.post(f"{base}?format={fmt}", json={})
+        assert r.status_code == 200, r.text
+        assert r.headers["x-export-rows"] == "10" and r.headers["x-export-truncated"] == "true"
+    r = await client.post(f"{base}?format=json", json={})
+    assert [item["id"] for item in json.loads(r.content)] == list(range(1, 11))
+    # Exactly the limit is not a cut.
+    r = await client.post(
+        f"{base}?format=csv", json={"filters": [{"column": "id", "op": "lte", "value": "10"}]}
+    )
+    assert r.headers["x-export-truncated"] == "false"
+    assert len(r.content.decode("utf-8-sig").splitlines()) == 11
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=client.base_url
+    ) as other:
+        await register(other, "stranger@example.com")
+        assert (await other.post(f"{base}?format=csv", json={})).status_code == 404
 
 
 async def test_private_hosts_blocked_when_disabled(client: httpx.AsyncClient) -> None:

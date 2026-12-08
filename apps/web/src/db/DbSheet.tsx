@@ -3,6 +3,10 @@ import clsx from 'clsx';
 import {
   ArrowDownAZ,
   ArrowUpAZ,
+  Braces,
+  Download,
+  FileSpreadsheet,
+  FileText,
   Filter,
   KeyRound,
   ListPlus,
@@ -15,16 +19,31 @@ import {
   X,
 } from 'lucide-react';
 import { Popover } from 'radix-ui';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 
-import { api, type DbTableInfo, type FilterOp, type RowsRequest } from '../api/client';
-import { Button, Input, Select, Spinner, Tooltip, useConfirm, useToast } from '../components/ui';
+import { api, type DbTableInfo, type ExportFormat, type FilterOp, type RowsRequest } from '../api/client';
+import {
+  Button,
+  Input,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuLabel,
+  MenuSeparator,
+  MenuTrigger,
+  Select,
+  Spinner,
+  Tooltip,
+  useConfirm,
+  useToast,
+} from '../components/ui';
 import { EMPTY_SELECTION, readSelection, type SelectionState } from '../editor/actions';
 import { FormulaBar } from '../editor/FormulaBar';
 import { useInversion } from '../editor/inversion';
 import { Toolbar } from '../editor/Toolbar';
 import { bootUniver, focusSheet as focusSheetIn, type FUniver } from '../editor/univer';
 import { useAuth } from '../lib/auth';
+import { downloadBlob } from '../lib/download';
 import { formatNumber, rowsWord } from '../lib/format';
 import { useSaveShortcut, useUnsavedGuard } from '../lib/unsaved';
 import { DbSheetController, type Query, type SheetState } from './sheetController';
@@ -218,9 +237,12 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
           </span>
         )}
         {meta.read_only_reason && (
-          <span className="flex shrink-0 items-center gap-1.5 rounded-md bg-white/[0.04] px-2 py-1 text-[12px] text-fg-muted">
-            <Lock className="size-3.5" /> {READ_ONLY_REASONS[meta.read_only_reason]}
-          </span>
+          // Short, so the table name keeps its room in the header; the reason is in the tooltip.
+          <Tooltip label={READ_ONLY_REASONS[meta.read_only_reason]}>
+            <span className="flex shrink-0 cursor-default items-center gap-1.5 rounded-md bg-white/[0.04] px-2 py-1 text-[12px] text-fg-muted">
+              <Lock className="size-3.5" /> Только чтение
+            </span>
+          </Tooltip>
         )}
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -255,6 +277,7 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
               Обновить
             </Button>
           </Tooltip>
+          <ExportMenu connectionId={connectionId} schema={schema} table={table} query={query} unsaved={dirty} />
         </div>
       </div>
 
@@ -318,6 +341,73 @@ export function DbSheet({ connectionId, schema, table }: { connectionId: string;
       </section>
       {guard}
     </div>
+  );
+}
+
+const EXPORT_FORMATS: Array<{ format: ExportFormat; label: string; icon: ReactNode }> = [
+  { format: 'xlsx', label: 'Excel', icon: <FileSpreadsheet className="size-4" /> },
+  { format: 'csv', label: 'CSV', icon: <FileText className="size-4" /> },
+  { format: 'json', label: 'JSON', icon: <Braces className="size-4" /> },
+];
+
+/** Download every row of the table (with the applied filters and sort) as a file. */
+function ExportMenu({
+  connectionId,
+  schema,
+  table,
+  query,
+  unsaved,
+}: {
+  connectionId: string;
+  schema: string;
+  table: string;
+  query: Query;
+  unsaved: boolean;
+}) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+
+  async function run(format: ExportFormat) {
+    setBusy(true);
+    try {
+      const result = await api.exportTable(connectionId, schema, table, format, query);
+      const name = `${schema === 'public' ? table : `${schema}.${table}`}.${format}`;
+      downloadBlob(result.blob, name);
+      const count = `${formatNumber(result.rows)} ${rowsWord(result.rows)}`;
+      if (result.truncated) {
+        toast(`${name}: первые ${count} — больше в один файл не помещается`, 'info');
+      } else {
+        toast(`${name}: ${count}`, 'success');
+      }
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Menu>
+      <MenuTrigger asChild>
+        <Button size="sm" variant="ghost" icon={<Download className="size-4" />} loading={busy}>
+          {busy ? 'Готовим файл…' : 'Экспорт'}
+        </Button>
+      </MenuTrigger>
+      <MenuContent align="end">
+        <MenuLabel>Скачать как</MenuLabel>
+        {EXPORT_FORMATS.map(({ format, label, icon }) => (
+          <MenuItem key={format} icon={icon} shortcut={`.${format}`} onSelect={() => void run(format)}>
+            {label}
+          </MenuItem>
+        ))}
+        <MenuSeparator />
+        <p className="max-w-[240px] px-2.5 pb-1.5 pt-1 text-[12px] leading-snug text-fg-subtle">
+          {query.filters.length ? 'Строки, подходящие под фильтры' : 'Все строки таблицы'}
+          {query.sort.length ? ', в текущей сортировке' : ''}.
+          {unsaved && ' Несохранённые изменения в файл не попадут.'}
+        </p>
+      </MenuContent>
+    </Menu>
   );
 }
 

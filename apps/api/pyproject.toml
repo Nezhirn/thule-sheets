@@ -14,6 +14,8 @@ dependencies = [
     "pyjwt>=2.15",
     "pwdlib[argon2]>=0.3",
     "openpyxl>=3.1.5",
+    # openpyxl writes and reads XLSX several times faster with it.
+    "lxml>=6.0",
     "cryptography>=50",
     "python-multipart>=0.0.32",
 ]
